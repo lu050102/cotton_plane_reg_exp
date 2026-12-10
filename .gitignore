@@ -1,0 +1,16 @@
+data/
+checkpoints/
+checkpoints_real_ft/
+checkpoints_v2/
+results/
+results_real_ft/
+results_v2/
+__pycache__/
+*.pyc
+*.pt
+*.onnx
+*.pcd
+*.png
+*.tar
+*.log
+PIPELINE_DONE
