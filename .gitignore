@@ -14,3 +14,5 @@ __pycache__/
 *.tar
 *.log
 PIPELINE_DONE
+env_info.txt
+run_all.sh
