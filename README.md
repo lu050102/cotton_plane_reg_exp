@@ -1,5 +1,7 @@
 # Cotton Bale Instance Plane Regression (`cotton_plane_reg`)
 
+> **新手 / 零基础同学请直接看这里 → [零基础保姆级上手教程（TUTORIAL_BEGINNER.md）](TUTORIAL_BEGINNER.md)**（只需拿到 500 帧数据集压缩包，复制粘贴 5 步命令即可完成环境配置、一键数据准备、训练、评测与浏览器可视化）。
+
 面向夹抱车（Cotton Clamp Forklift）的**棉包主体操作面三维平面直接回归与可微几何求解**代码库，兼容 **v1.3 棉包主体平面融合标注规范**，全部推理模块仅使用标准 **ONNX Opset-17 / TensorRT** 原生算子（零 SVD / Eigh / Inverse），面向 Jetson Orin 等车载域控实时部署。
 
 ![V3-MH Multi-Hypothesis Consensus IRLS vs RANSAC-3D](docs/summary_v3_mh_vs_ransac.png)
