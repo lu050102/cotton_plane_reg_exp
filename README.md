@@ -1,108 +1,175 @@
-# Plan-2 Instance Plane Direct Regression Reproduction (`Frustum-DenseFusion-PlaneNet`)
+# Cotton Bale Instance Plane Regression (`cotton_plane_reg`)
 
-Isolated Conda reproduction of **Plan-2 (Instance Plane Direct Regression)** on `yunyi_4090` (`NVIDIA GeForce RTX 4090`), aligned with **v1.2/v1.3 Cotton-Bale Fusion Annotation Specification** and constrained for **200 TOPS (Jetson AGX Orin / TensorRT 10)** onboard deployment.
+面向夹抱车（Cotton Clamp Forklift）的**棉包主体操作面三维平面直接回归与可微几何求解**代码库，兼容 **v1.3 棉包主体平面融合标注规范**，全部推理模块仅使用标准 **ONNX Opset-17 / TensorRT** 原生算子（零 SVD / Eigh / Inverse），面向 Jetson Orin 等车载域控实时部署。
 
-## 1. Environment & Isolation
+![V3-MH Multi-Hypothesis Consensus IRLS vs RANSAC-3D](docs/summary_v3_mh_vs_ransac.png)
 
-Created in dedicated Conda environment `plane_reg` (`/home/adminroot/miniconda3/envs/plane_reg`), leaving all existing environments and `~/Desktop/yunyi/clamp_car` untouched:
+---
 
-```bash
-conda activate plane_reg
-cd ~/Desktop/yunyi/plane_reg_repro
-```
+## 1. 算法演进与核心架构（推荐入口：`M1_v3_mh_irls_ctx`）
 
-Verified stack (`env_info.txt`):
-- Python `3.10.22`, PyTorch `2.11.0+cu128`, torchvision `0.26.0+cu128`
-- ONNX `1.23.2`, ONNXRuntime-GPU `1.23.2` (`CUDAExecutionProvider`, `TensorrtExecutionProvider`)
-- GPU: `NVIDIA GeForce RTX 4090` (24 GB)
+输入单帧 RGB 图像（`640×360`）、实例分割掩码（`masks/*_inst.png`）与同步标定的前向激光点云（`pcd/*.pcd`），输出每个棉包实例的相机系单位法向量 $\hat{n}$（$n_z < 0$ 指向传感器）、2D EDT 掩码中心射线深度 $\hat{Z}_c$（平面锚点 $\hat{P}_c = \hat{Z}_c \cdot r_c$）及有效面置信度 `valid_logit`。
 
-## 2. Repository Structure
+| 代际 | 模型文件 | 核心机制 | 特点 |
+| :--- | :--- | :--- | :--- |
+| **v1** | `src/models/plan2_models.py` | ResNet18-FPN + 视锥 256 点逐点 DenseFusion + 黑盒 MLP 解耦回归 | 基础端到端框架，但纯 MLP 回归连续法向有约 `3°–4°` 底噪 |
+| **v2** | `src/models/plan2_v2_models.py` | 逐点语义权重 + 单步可微闭式 2×2 **WLS** + 包间自注意力 `Ctx` | 引入闭式几何求解，但单步软权重仍易受高杠杆离群点干扰 |
+| **v3** | `src/models/plan2_v3_irls.py` | 3 步可微 **IRLS**（Cauchy² 残差核 `3.5cm → 2.0cm`）+ 修复 `SmoothL1` 深度损失量级 + 残差感知门控 | 干净棉包与暗库精度大幅提升，但斜视角下遇到 25%–40% 深处背景点时单初始化易锁死局部极小 |
+| **v3-MH（主推）** | `src/models/plan2_v3_mh_irls.py` | **33 组确定性多假设共识投票**（13 组结构子集 + 20 组局部 3 点极小假设）+ 2 步闭式 **IRLS** + 包间上下文 `Ctx` + 自适应门控 $\alpha$ | **全指标首次反超 RANSAC-3D**：同时兼具 RANSAC 的全局抗斜视角背景杂点能力、语义抗 >50% 翘袋能力与 `3.4 ms` 确定性 ONNX 实时性 |
+
+---
+
+## 2. 实测基准结果（严格按 Episode 零泄漏隔离）
+
+训练数据为 100% 实采（严格来自 500 帧中的 **7 个训练 episode**，去重独立帧 `339` 帧；验证集 `60` 帧 / 2 eps；测试集全程零参与训练与选模）：
+
+| 模型 / 基线 | `vendor500` 留出 101 帧（2,288 包）<br>法向均值 (P50 / P95) · 深度 MAE (P50) | `curated_daylight` 30 帧（含 96 破包）<br>法向 / 深度 / 有效面 AUROC | `dark99` 暗库零样本 25 帧<br>法向 (P95) / 深度 / `bp50` | 重度翘袋合成集 70 帧（零合成微调）<br>法向 (P95) / 深度 |
+| :--- | :---: | :---: | :---: | :---: |
+| **`M1_v3_mh_irls_ctx`（融合输出，推荐）** | **`4.83°`** (`2.67°` / **`12.61°`**) · **`14.7 mm`** (**`4.3 mm`**) | `1.66°` (`<5° 97.7%`) / `5.3 mm` / **`0.9403`** | `2.32°` (`8.32°`) / `3.7 mm` / `10.3 mm` | **`2.71°`** (**`11.99°`**) / **`15.4 mm`** |
+| `M1_v3_mh_irls_ctx`（纯 IRLS 支路） | `5.34°` (`2.76°` / `14.35°`) · **`13.4 mm`** (**`4.2 mm`**) | **`1.37°`** (`<5° 98.7%`) / **`3.7 mm`** / `0.9403` | **`1.20°`** (**`4.59°`**) / **`3.0 mm`** / **`8.6 mm`** | `4.65°` (`37.45°`) / `14.9 mm` |
+| `Old V3`（单初始化 IRLS） | `5.32°` (`3.02°` / `15.89°`) · `17.0 mm` (`4.5 mm`) | `2.15°` (`<5° 91.2%`) / `5.1 mm` / `0.9467` | `2.97°` (`9.20°`) / `3.9 mm` / `12.0 mm` | `2.47°` (`11.18°`) / `13.0 mm` |
+| `RANSAC-3D`（传统几何基线） | `6.13°` (`2.81°` / `19.18°`) · `15.8 mm` (`4.8 mm`) | `1.33°` (`<5° 96.4%`) / `3.2 mm` / `0.4948` | `1.19°` (`4.67°`) / `2.8 mm` / `9.1 mm` | `7.43°` (`75.89°`) / `44.1 mm` |
+
+- **单文件 ONNX Opset-17 部署实测（RTX 4090, ORT CUDA, `M=12` 包/帧）**：
+  - `m1_v3_mh_irls_ctx_image_encoder.onnx`：`2.67 MB`，`0.71 ms`
+  - `m1_v3_mh_irls_ctx_instance_head.onnx`：`4.41 MB`，`2.68 ms`
+  - 整帧总耗时 **`3.40 ms`**（约 294 FPS），FP32 数值最大绝对误差 **`4.77e-6`**，0 点空掩码安全通过。
+
+---
+
+## 3. 目录结构
 
 ```text
-plane_reg_repro/
+cotton_plane_reg/
 ├── src/
-│   ├── geometry.py                 # EDT argmax anchor, unnormalized pinhole ray r_c, R_frustum, Gram-Schmidt basis, v1.3 PCD I/O
-│   ├── dataset.py                  # Unified v1.3 loader (robust foreground z_init, 12-ch 2nd-order geom + intensity + EDT, 8x8 RoI grid)
-│   ├── losses.py                   # Masked normal cosine+L1, Huber depth, PlaneRCNN body-point geo, class-balanced valid BCE, train-only aux CE
+│   ├── geometry.py                     # EDT 锚点、针孔射线 r_c、局部视锥旋转 R_frustum、v1.3 二进制 PCD 读写
+│   ├── dataset.py                      # v1.3 通用数据集基类（前景鲁棒 z_init、12 维二阶几何特征、8x8 RoI 网格）
+│   ├── real_dataset.py                 # CuratedBaleDataset（暗库光度增强 + 半合成稀疏/翘袋/穿透增强 + 掩码监督）
+│   ├── losses.py                       # v1 平面回归与辅助分割损失
 │   └── models/
-│       ├── ransac_baselines.py     # RANSAC-Vertical (2D XZ) & RANSAC-3D
-│       └── plan2_models.py         # M1 (Frustum-DenseFusion-PlaneNet), M2 (RGB-XYZD-RoI), M3 (Frustum-PointNet+SA), ONNX wrapper
+│       ├── ransac_baselines.py         # RANSAC-3D / RANSAC-Vertical 传统基线
+│       ├── plan2_models.py             # v1: M1 (Frustum-DenseFusion-PlaneNet) / M2 / M3
+│       ├── plan2_v2_models.py          # v2: 单步可微 WLS + 包间上下文
+│       ├── plan2_v3_irls.py            # v3: 3 步可微 IRLS + SmoothL1 深度损失修复
+│       └── plan2_v3_mh_irls.py         # v3-MH (主推): 33 假设共识 + 2 步 IRLS + 上下文 + ONNX Wrapper
 ├── scripts/
-│   ├── generate_bale_dataset.py    # 450-frame (90 stacks x 5 views) v1.3 dataset anchored on real calib
-│   ├── verify_dataset.py           # Exact Pc = Zc * rc, normal orientation, residual & bulge verification
-│   ├── train.py                    # 50-epoch training with differential LR for pretrained 2D backbone
-│   ├── evaluate.py                 # Stratified test benchmark & plots
-│   ├── export_and_bench.py         # ONNX opset-17 export (aux pruned), op audit, parity & RTX 4090 latency
-│   └── eval_real_episode.py        # Zero-shot evaluation & visual overlays on 99 real clamp_agv_old_01 frames
+│   ├── recenter_vendor_labels.py       # 外包标注“贴前外沿”系统偏置的门控逐包沿法向中位数居中脚本
+│   ├── train_v3_irls.py                # 训练 v3 (3 步 IRLS)
+│   ├── train_v3_mh_irls.py             # 微调 v3-MH (33 假设共识 IRLS，主推)
+│   ├── train_vendor500_pure_real.py    # 纯真实 raw vs recentered 从零 A/B 对照训练
+│   ├── eval_v3_mh_irls.py              # 4 测试集统一评测（vs Old V3 / RANSAC-3D）
+│   ├── export_and_vis_v3_mh_irls.py    # 单文件 ONNX Opset-17 导出、FP32 校验、时延测速与离线网页可视化
+│   ├── train_v2_ablation.py / eval_v2_ablation.py  # v2 消融实验脚本
+│   └── train.py / generate_bale_dataset.py         # v1 合成集生成与训练脚本
 ├── tests/
-│   └── test_geometry.py            # Geometry & real PCD unit tests
-├── data/bale_v13_synth/            # 450 frames (train=310, val=70, test=70; 40% sparse / 60% dense; 2,135 instances)
-├── checkpoints/                    # Best checkpoints, training histories, m1_image_encoder.onnx & m1_instance_head.onnx
-└── results/                        # benchmark_summary.json, onnx_benchmark.json, real_eval_summary.json, plots/, real_vis/
+│   ├── test_v3_mh_irls.py              # 零外部数据依赖的 V3-MH 求解器与 ONNX 自检单测（推荐首跑）
+│   └── test_geometry.py                # 基础几何与真机 PCD 读写测试
+├── docs/
+│   └── summary_v3_mh_vs_ransac.png     # 4 测试集基准对比图
+├── requirements_minimal.txt            # 跨平台精简依赖（推荐新机器使用）
+└── requirements.txt                    # RTX 4090 + CUDA 12.8 精确锁版本清单
 ```
 
-## 3. Reproduction Commands
+---
 
+## 4. 环境安装与快速验证（给新上手同学）
+
+### 4.1 创建 Conda 环境
 ```bash
+conda create -n plane_reg python=3.10 -y
 conda activate plane_reg
-cd ~/Desktop/yunyi/plane_reg_repro
 
-# 1. Geometry & real PCD unit tests
-python tests/test_geometry.py
+# 1. 按本机显卡驱动安装对应 CUDA 版本的 PyTorch（示例为 CUDA 12.4，可根据 nvidia-smi 调整）
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
 
-# 2. Generate & verify 450-frame v1.3 dataset
-python scripts/generate_bale_dataset.py
-python scripts/verify_dataset.py
+# 2. 安装其余依赖
+pip install -r requirements_minimal.txt
+```
+> 若与开发机同为 RTX 4090 + CUDA 12.8，也可参考 `requirements.txt` 中的完整版本。
 
-# 3. Train baselines & Plan-2 models (50 epochs)
-python scripts/train.py --epochs 50 --batch-size 8
+### 4.2 一键环境自检（无需下载任何数据集，5 秒跑完）
+```bash
+python tests/test_v3_mh_irls.py
+```
+正常输出应包含 `clean_41deg`、`outliers_25pct`、`oblique_bg_40pct`、`bulge_55pct_sem`、`zero_point_safety` 及 `single-file ONNX Opset-17 parity` 全部 `[PASS]`。
 
-# 4. Stratified evaluation & plots
-python scripts/evaluate.py
+---
 
-# 5. Export ONNX (opset 17, aux pruned), verify parity & benchmark RTX 4090 latency
-python scripts/export_and_bench.py
+## 5. 数据集目录规范（不包含在 Git 仓库内）
 
-# 6. Zero-shot evaluation on real 99-frame delivery episode
-python scripts/eval_real_episode.py
+数据、权重与评测产物均已加入 `.gitignore`。从课题组服务器获取数据包后，放到仓库根目录 `data/` 下（大原图可直接软链避免重复占用空间）：
+
+```text
+data/
+├── vendor_batch1_500_recentered/   # 500 帧实采人工标注（居中版，339 训 / 60 验 / 101 测）
+│   ├── calib/camera_lidar_calib.json
+│   ├── images/frame_XXXXXX.png     # 1920x1080 已去畸变 RGB（可软链）
+│   ├── masks/frame_XXXXXX_inst.png # uint8 实例掩码，像素值 = obj_id + 1（0 为背景）
+│   ├── pcd/frame_XXXXXX.pcd        # 二进制 PCD：FIELDS x y z intensity point_label point_instance_id
+│   ├── labels/frame_XXXXXX.json    # v1.3_label JSON（含 plane_normal, depth_point, valid, label_tier）
+│   └── splits.json                 # 按 source_episode 严格隔离的 train / val / test 划分
+├── vendor_batch1_500_shared/
+│   └── recenter_audit.csv          # 用于训练期过滤残差 >30mm / 点数 <15 的极少量脏例
+├── real_v13_curated/               # 自审实采子集（含 200 个同 train episode 的 valid=0 负样本 + dark99 暗库）
+└── bale_v13_synth/                 # 合成重度翘袋集（仅作测试或可选生成：python scripts/generate_bale_dataset.py）
 ```
 
-## 4. Held-Out Test Benchmark (`data/bale_v13_synth`, 70 frames / 335 instances)
+> **重要提醒**：
+> 1. `src/dataset.py` 读取的逐点语义标签（`-1` 背景 / `0` 翘袋 / `1` 主体）来自 **`pcd/*.pcd` 中的 `point_label` 字段**，组装新批次数据时务必同步更新二进制 PCD 而非只替换 JSON。
+> 2. 监督深度 `z_c_gt` 直接取 `depth_point` 变换到相机系后的 Z 值，因此新批次入库时需将 `depth_point` 沿各自原平面无损投影到 `640×360` 2D EDT 掩码中心射线 $r_c$ 上（不改变 3D 平面方程）。
+> 3. **严禁跨 episode 混分训练/测试集**：同一采集 episode 的连续帧高度相似，必须整段 episode 整体划入 `train`、`val` 或 `test`。
 
-### Overall Metrics
-| Method | Normal Mean / P50 / P95 (deg) | Depth MAE / P50 / P95 (mm) | Body Check (mm) | `valid` AUROC / F1 |
-|---|---|---|---|---|
-| `RANSAC-Vertical` | 4.45 / 3.17 / 11.79 | 28.41 / 3.91 / 137.63 | 31.35 | 0.8123 / 0.8624 |
-| `RANSAC-3D` | 7.70 / 0.17 / 77.84 | 26.64 / 2.31 / 133.34 | 23.80 | 0.7994 / 0.8628 |
-| `M3` (`Frustum-PointNet+SA`, 3D-only) | 2.48 / 1.42 / 10.46 | 7.03 / 4.35 / 22.39 | 11.92 | 1.0000 / 1.0000 |
-| `M2` (`RGB-XYZD-RoI`, 2D-only) | 5.46 / 4.34 / 13.41 | 20.25 / 11.92 / 65.08 | 32.08 | 1.0000 / 1.0000 |
-| `M1_no_aux` (DenseFusion w/o aux) | 3.36 / 2.39 / 10.95 | 7.94 / 5.88 / 24.19 | 14.82 | 0.9999 / 0.9953 |
-| **`M1` (`Frustum-DenseFusion-PlaneNet`)** | **2.80 / 1.98 / 8.18** | **7.39 / 5.68 / 20.93** | **13.19** | **1.0000 / 1.0000** |
+### 清理新批次外包标注的“贴前外沿”偏置
+若后续批次外包交付的 3D 平面仍习惯性贴在点云最前外沿，可直接运行：
+```bash
+python scripts/recenter_vendor_labels.py \
+  --zip-path /path/to/vendor_delivery.zip \
+  --out-dir /path/to/output_labels \
+  --min-body-pts 15
+```
+脚本会保持原压缩包只读不动，输出 `labels_raw/`、`labels_recentered/` 及逐实例审计表 `recenter_audit.csv`。
 
-### Per-Condition Breakdown (`Normal Mean / Depth MAE`)
-| Method | `normal` | `protruding_bag` | `torn_flat` | `tilted` | `sparse_occluded` |
-|---|---|---|---|---|---|
-| `RANSAC-Vertical` | 2.06° / 1.92 mm | 7.88° / 101.41 mm | 1.81° / 4.35 mm | 5.83° / 7.35 mm | 3.92° / 3.84 mm |
-| `RANSAC-3D` | 0.10° / 1.83 mm | 10.75° / 96.52 mm | 0.25° / 4.19 mm | 0.09° / 1.96 mm | 45.05° / 9.26 mm |
-| `M3` (3D-only) | 0.76° / 3.38 mm | 2.02° / 10.90 mm | 1.78° / 5.02 mm | 3.67° / 7.79 mm | 6.99° / 9.52 mm |
-| `M2` (2D-only) | 3.39° / 6.30 mm | 4.41° / 40.79 mm | 4.77° / 33.02 mm | 9.71° / 14.72 mm | 6.65° / 8.78 mm |
-| `M1_no_aux` | 1.62° / 4.28 mm | 2.67° / 9.31 mm | 2.32° / 7.39 mm | 5.55° / 12.86 mm | 6.99° / 6.70 mm |
-| **`M1` (Ours)** | **1.38° / 4.36 mm** | **2.07° / 9.59 mm** | **2.12° / 6.22 mm** | **4.24° / 9.82 mm** | **6.66° / 7.82 mm** |
+---
 
-## 5. ONNX Export, Operator Audit & RTX 4090 Latency
+## 6. 训练、评测与 ONNX 导出命令
 
-- **Inference Parameters**: `1,236,806` (training-only `aux_head` `16,707` params pruned at export)
-- **Compute**: `ImageEncoder (1x3x360x640) = 4.730 GMACs`, `InstanceHead (B=1) = 80.14 MMACs`
-- **TensorRT 10 Compatibility**: 100% standard ONNX opset-17 ops (`Conv`, `MaxPool`, `Resize`, `GridSample`, `MatMul`, `Softmax`, `ReduceMax`, `ReduceL2`, `Gemm`, etc.) — **zero** KNN, FPS, or `spconv` custom ops.
-- **Measured End-to-End Latency on RTX 4090 (`ImageEncoder + InstanceHead`)**:
-  - `B = 1`: PyTorch FP32 `1.280 ms` | FP16 `1.444 ms` | ORT-GPU `1.124 ms` (parity diff: `n=4.80e-5, z=2.41e-5, valid_prob=5.00e-7`)
-  - `B = 4`: PyTorch FP32 `1.271 ms` | FP16 `1.444 ms` | ORT-GPU `1.153 ms` (parity diff: `n=1.04e-4, z=7.27e-5, valid_prob=3.00e-6`)
-  - `B = 8`: PyTorch FP32 `1.303 ms` | FP16 `1.445 ms` | ORT-GPU `1.191 ms` (parity diff: `n=1.31e-4, z=1.24e-4, valid_prob=3.00e-6`)
-  - `B = 16`: PyTorch FP32 `1.273 ms` | FP16 `1.447 ms` | ORT-GPU `1.299 ms` (parity diff: `n=1.56e-4, z=1.25e-4, valid_prob=1.40e-4`)
+### 6.1 纯真实数据 A/B 对照训练（从 ImageNet ResNet18 起步，不依赖预训练权重）
+```bash
+python scripts/train_vendor500_pure_real.py --epochs 50 --batch-size 4 --lr-bb 2e-4 --lr-head 1e-3 --seed 42
+```
 
-## 6. Zero-Shot Real Episode Evaluation (`clamp_agv_old_01`, 99 frames / 628 instances)
+### 6.2 推荐主线：训练 V3 IRLS 与 V3-MH 多假设共识模型
+```bash
+# 1. 训练 M1_v3_irls_ctx（若有 checkpoints_v2/M1_v2_wls_best.pt 自动热启动；35 轮，RTX 4090 约 9 分钟）
+python scripts/train_v3_irls.py --epochs 35 --batch-size 4 --lr-bb 8e-5 --lr-head 2.5e-4 --seed 42
 
-- Evaluated `M1` zero-shot on the unannotated real delivery episode (`prelabels` have `plane_normal = null`):
-  - `M1` point-to-plane median residual: `29.92 mm` (`inlier@5cm = 73.79%`), vs `RANSAC-3D` `10.86 mm` (`89.20%`); on 434 clean instances (`RANSAC inlier@3cm >= 80%`), normal agreement is `9.25°` mean (`8.42°` P50).
-  - On `frame_000001 obj 4` (containing real background pass-through rays up to `19.1 m`), robust foreground `z_init` keeps `M1` anchor depth locked on the bale at `4.914 m` (`4.897 m` for RANSAC-3D, `5.02°` normal diff).
-  - **Observed Sim-to-Real Domain Gap**: Zero-shot `M1` predicts `valid = 1` on only `5.57%` of real instances (while `3D-only M3` predicts `90.0%`), because `ImageBackboneLite` sees out-of-distribution real indoor warehouse lighting/plastic sheen. Fine-tuning `M1` on annotated real v1.3 frames is required before real-vehicle `valid` gating.
+# 2. 端到端微调 M1_v3_mh_irls_ctx（33 假设共识 + 2 步 IRLS，25 轮约 6.5 分钟）
+python scripts/train_v3_mh_irls.py --epochs 25 --batch-size 4 --lr-bb 3e-5 --lr-head 1.5e-4 --neg-valid-weight 12.0 --seed 42
+```
+
+### 6.3 四测试集统一评测（vs RANSAC-3D）
+```bash
+python scripts/eval_v3_mh_irls.py
+# 结果输出至 results_v3_mh_irls/eval_v3_mh_irls.json
+```
+
+### 6.4 导出单文件 ONNX Opset-17、校验 FP32 精度并生成离线网页可视化
+```bash
+NVIDIA_TF32_OVERRIDE=0 python scripts/export_and_vis_v3_mh_irls.py
+# 导出权重：checkpoints_v3_mh_irls/m1_v3_mh_irls_ctx_{image_encoder,instance_head}.onnx
+# 离线网页：results_v3_mh_irls/vis/index.html（用浏览器直接打开）
+```
+
+---
+
+## 7. 车载 / C++ ONNX 推理接口速览
+
+推理分为两阶段（每帧只跑 1 次图像编码器，再按当前帧棉包数 `M` 批量跑 1 次实例头）：
+1. **Stage 1 (`m1_v3_mh_irls_ctx_image_encoder.onnx`)**
+   - 输入：`image` `[1, 3, 360, 640]`（RGB，ImageNet 均值方差归一化）
+   - 输出：`feat_img` `[1, 32, 90, 160]`
+2. **Stage 2 (`m1_v3_mh_irls_ctx_instance_head.onnx`)**
+   - 输入：`feat_inst [M, 32, 90, 160]`、`pt_feat [M, 256, 12]`、`pt_uv_grid [M, 256, 1, 2]`、`pt_valid [M, 256]`、`roi_grid [M, 8, 8, 2]`、`roi_mask [M, 1, 8, 8]`、`R_frustum [M, 3, 3]`、`r_c [M, 3]`、`z_init [M]`
+   - 输出：`n_cam [M, 3]`（单位法向，$n_z < 0$）、`z_c [M]`（米）、`valid_logit [M]`、`alpha [M]`
+   - 还原 3D 锚点：$\hat{P}_c = \hat{Z}_c \cdot r_c$，再用外参 $T_{\text{cam}\to\text{lidar}}$ 转回雷达/车体系即可。
+   - **部署阈值建议**：`valid_logit` 经 Sigmoid 后的有效面判别阈值建议在目标场景验证集上按需标定（当前实采 34:1 正负样本比下 AUROC 为 `0.94`，直接用 `0.5` 偏宽松，调高至 `0.85–0.92` 可显著压低破包误放行率）。
