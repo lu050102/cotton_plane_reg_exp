@@ -35,11 +35,11 @@ from src.models.plan2_v3_mh_irls import (
 from src.real_dataset import CuratedBaleDataset, collate_curated_batch
 
 
-def export_single_file_onnx(model: FrustumDenseFusionPlaneNetV3MH, out_dir: str) -> Dict[str, Any]:
+def export_single_file_onnx(model: FrustumDenseFusionPlaneNetV3MH, out_dir: str, file_prefix: str = "m1_v3_mh_irls_ctx") -> Dict[str, Any]:
     os.makedirs(out_dir, exist_ok=True)
     m_cpu = model.cpu().eval()
-    enc_path = os.path.join(out_dir, "m1_v3_mh_irls_ctx_image_encoder.onnx")
-    head_path = os.path.join(out_dir, "m1_v3_mh_irls_ctx_instance_head.onnx")
+    enc_path = os.path.join(out_dir, f"{file_prefix}_image_encoder.onnx")
+    head_path = os.path.join(out_dir, f"{file_prefix}_instance_head.onnx")
 
     dummy_img = torch.randn(1, 3, 360, 640)
     torch.onnx.export(
@@ -373,12 +373,17 @@ def main() -> None:
     if not os.path.isfile(ckpt_path):
         raise FileNotFoundError(f"找不到权重: {ckpt_path}\n请先运行: python scripts/train_v3_mh_irls.py --epochs 35")
 
+    # Tagged exports live in their own directory (e.g. checkpoints_v3_mh_irls/p0p1_onnx/)
+    # so P0/P1/P0P1/P2 ONNX artifacts never overwrite each other; untagged stays in ckpt_dir.
+    onnx_dir = os.path.join(ckpt_dir, f"{args.tag}_onnx") if args.tag else ckpt_dir
+    file_prefix = f"m1_v3_mh_irls_{args.tag}" if args.tag else "m1_v3_mh_irls_ctx"
+
     m_mh = FrustumDenseFusionPlaneNetV3MH(
         img_ch=32, pt_ch=12, pretrained=False, include_aux=True, use_inter_ctx=True,
         use_cross_attn=args.use_cross_attn, use_point_sa=args.use_point_sa, ctx_layers=args.ctx_layers,
     )
     m_mh.load_state_dict(torch.load(ckpt_path, map_location="cpu", weights_only=False)["state_dict"], strict=True)
-    onnx_info = export_single_file_onnx(m_mh, ckpt_dir)
+    onnx_info = export_single_file_onnx(m_mh, onnx_dir, file_prefix=file_prefix)
     with open(os.path.join(PROJECT_ROOT, "results_v3_mh_irls", f"onnx_v3_mh_parity{'_' + args.tag if args.tag else ''}.json"), "w", encoding="utf-8") as f:
         json.dump(onnx_info, f, indent=2)
 

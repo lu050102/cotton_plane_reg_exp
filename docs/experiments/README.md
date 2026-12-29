@@ -30,6 +30,7 @@
 - 训练：warmstart 自 `M1_v3_mh_irls_ctx_best.pt`，35 轮，~25.7s/轮，best_ep=4（sc 5.798）；EP10–35 在 6.0–8.0 间波动，没再刷新最好。89 个新增参数随机初始化（输出投影零初始化）。
 - 权重：`checkpoints_v3_mh_irls/M1_v3_mh_irls_ctx_p0p1_best.pt`；日志 `p0p1_train.log`；history `M1_v3_mh_irls_ctx_p0p1_history.json`。
 - 评测：`scripts/eval_p0p1_compare.py`（五方 base/P0/P1/P2/P0P1）→ `results_v3_mh_irls/eval_p0p1_compare.json`。
+- ONNX：`checkpoints_v3_mh_irls/p0p1_onnx/`（encoder 2.67MB + head 9.81MB，FP32 parity head 2.86e-06 / enc 5.72e-06，latency M=12 **8.274ms**）；parity JSON `results_v3_mh_irls/onnx_v3_mh_parity_p0p1.json`；可视化 `results_v3_mh_irls/vis/index.html`（101 帧）。导出命令 `export_and_vis_v3_mh_irls.py --tag p0p1 --use-cross-attn --use-point-sa --ctx-layers 2`。带 tag 的导出目录互相隔离（`<tag>_onnx/`），不再覆盖基线/P1 的 ONNX。
 - 结论：**多项第一**——P95 12.92°（五方最低，比 P0 13.84 又降 0.92°）、valid_auroc 0.8021（五方最高，比 P1 0.7703 +0.032）、valid_f1 0.9991（最高）、<3° 55.4%（最高）、z 15.90mm（与 P1 并列最好）。法向均值 4.90° 与 P0/P1 持平（没叠加成 4.4°）。pt_w_auroc 0.6918 介于 P0 0.6956 和 P1 0.6709 之间（不如 P0）。
 - 解读：P1 的“有效/无效判别 + 实例 decoder”与 P0 的“跨模态逐点权重”在 valid_auroc 上正向叠加（0.7703→0.8021），长尾 P95 也更低（两种机制互补，兜住了不同难例）；但法向均值没继续降，说明 −0.5° 那部分收益两者重叠（都来自同一批“点看图像”信息）。
   
@@ -85,4 +86,6 @@ python scripts/train_v3_mh_irls.py --epochs 35 --batch-size 2 --use-cross-attn -
   --tag p0p1 --init-from checkpoints_v3_mh_irls/M1_v3_mh_irls_ctx_best.pt
 # 评测（各自分支）
 python scripts/eval_p0_compare.py    # P1: eval_p1_compare.py  P2: eval_p2_compare.py  五方: eval_p0p1_compare.py
+# ONNX 导出（P0P1）
+python scripts/export_and_vis_v3_mh_irls.py --tag p0p1 --use-cross-attn --use-point-sa --ctx-layers 2
 ```
