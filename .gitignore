@@ -24,3 +24,15 @@ run_all.sh
 
 # Keep README benchmark plots tracked
 !docs/*.png
+
+# 2026-12-29 GitHub 私有仓库（给师兄看）：本次实验的权重/ONNX/结果/可视化入库；data/ 原始数据仍排除
+!checkpoints_v3_mh_irls/
+!checkpoints_v3_mh_irls/**
+!results_v3_mh_irls/
+!results_v3_mh_irls/**
+
+# --- 2026-12-29: 上传到私有仓库审阅：纳入权重/ONNX/结果（data/ 原始数据仍排除）---
+!checkpoints_v3_mh_irls/
+!checkpoints_v3_mh_irls/**
+!results_v3_mh_irls/
+!results_v3_mh_irls/**

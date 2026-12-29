@@ -1,0 +1,15 @@
+Using device: cuda (NVIDIA GeForce RTX 5060 Laptop GPU)
+[INFO] data/real_v13_curated 未检测到，自动以纯 500 帧独立模式运行（仅使用 vendor_batch1_500_recentered）。
+[INFO] warmstart: 89 new P0/P1 params randomly initialized (output projs zero-init).
+=== TRAINING M1_v3_mh_irls_ctx_p0p1 (frames/ep=339, epochs=35, lr_bb=3e-05, lr_head=0.00015) ===
+[M1_v3_mh_irls_ctx_p0p1 Ep 01/35] (26.9s) tr=1.520(n=0.0495,z=0.0167,irls=0.336) | val n=7.26(p50=2.32,irls=7.37) z=8.4mm alp=0.75 sc=8.10 bn=18.9 *BEST*
+[M1_v3_mh_irls_ctx_p0p1 Ep 02/35] (25.7s) tr=1.508(n=0.0503,z=0.0160,irls=0.356) | val n=5.82(p50=2.00,irls=7.06) z=8.2mm alp=0.76 sc=6.65 bn=16.7 *BEST*
+[M1_v3_mh_irls_ctx_p0p1 Ep 04/35] (25.7s) tr=1.396(n=0.0443,z=0.0162,irls=0.307) | val n=4.93(p50=2.07,irls=7.42) z=8.7mm alp=0.75 sc=5.80 bn=13.8 *BEST*
+[M1_v3_mh_irls_ctx_p0p1 Ep 05/35] (25.6s) tr=1.438(n=0.0500,z=0.0154,irls=0.302) | val n=6.53(p50=2.10,irls=7.57) z=8.8mm alp=0.75 sc=7.40 bn=12.6
+[M1_v3_mh_irls_ctx_p0p1 Ep 10/35] (25.7s) tr=1.283(n=0.0402,z=0.0148,irls=0.294) | val n=5.25(p50=2.05,irls=7.43) z=8.1mm alp=0.75 sc=6.06 bn=10.3
+[M1_v3_mh_irls_ctx_p0p1 Ep 15/35] (25.9s) tr=1.390(n=0.0470,z=0.0152,irls=0.277) | val n=5.62(p50=2.02,irls=7.13) z=8.2mm alp=0.75 sc=6.44 bn=10.6
+[M1_v3_mh_irls_ctx_p0p1 Ep 20/35] (25.9s) tr=1.362(n=0.0472,z=0.0154,irls=0.262) | val n=7.15(p50=2.05,irls=7.28) z=8.5mm alp=0.75 sc=7.99 bn=9.3
+[M1_v3_mh_irls_ctx_p0p1 Ep 25/35] (25.9s) tr=1.268(n=0.0422,z=0.0145,irls=0.260) | val n=6.25(p50=2.03,irls=6.64) z=8.3mm alp=0.75 sc=7.08 bn=8.9
+[M1_v3_mh_irls_ctx_p0p1 Ep 30/35] (25.5s) tr=1.332(n=0.0459,z=0.0157,irls=0.266) | val n=5.64(p50=2.06,irls=7.03) z=8.4mm alp=0.75 sc=6.48 bn=9.0
+[M1_v3_mh_irls_ctx_p0p1 Ep 35/35] (25.4s) tr=1.251(n=0.0418,z=0.0137,irls=0.275) | val n=5.89(p50=2.11,irls=6.68) z=8.5mm alp=0.75 sc=6.74 bn=9.5
+FINISHED M1_v3_mh_irls_ctx_p0p1: best_ep=4, best_score=5.798, ckpt=/home/lc/桌面/work/cotton_plane_reg/checkpoints_v3_mh_irls/M1_v3_mh_irls_ctx_p0p1_best.pt

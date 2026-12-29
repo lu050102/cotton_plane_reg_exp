@@ -1,0 +1,16 @@
+Using device: cuda (NVIDIA GeForce RTX 5060 Laptop GPU)
+[INFO] data/real_v13_curated 未检测到，自动以纯 500 帧独立模式运行（仅使用 vendor_batch1_500_recentered）。
+=== TRAINING M1_v3_mh_irls_ctx_p0p1_ow03 (frames/ep=339, epochs=35, lr_bb=3e-05, lr_head=0.00015) ===
+[M1_v3_mh_irls_ctx_p0p1_ow03 Ep 01/35] (26.6s) tr=1.510(n=0.0464,z=0.0162,irls=0.279) | val n=7.58(p50=2.21,irls=7.17) z=9.3mm alp=0.74 sc=8.51 bn=15.3 *BEST*
+[M1_v3_mh_irls_ctx_p0p1_ow03 Ep 02/35] (25.6s) tr=1.512(n=0.0480,z=0.0160,irls=0.312) | val n=6.88(p50=2.05,irls=7.39) z=8.4mm alp=0.74 sc=7.72 bn=12.9 *BEST*
+[M1_v3_mh_irls_ctx_p0p1_ow03 Ep 03/35] (26.5s) tr=1.429(n=0.0446,z=0.0157,irls=0.266) | val n=6.04(p50=2.16,irls=7.51) z=9.3mm alp=0.75 sc=6.97 bn=11.8 *BEST*
+[M1_v3_mh_irls_ctx_p0p1_ow03 Ep 04/35] (25.6s) tr=1.399(n=0.0414,z=0.0166,irls=0.266) | val n=5.48(p50=2.08,irls=7.90) z=8.5mm alp=0.74 sc=6.33 bn=12.4 *BEST*
+[M1_v3_mh_irls_ctx_p0p1_ow03 Ep 05/35] (25.6s) tr=1.442(n=0.0459,z=0.0154,irls=0.288) | val n=5.79(p50=2.18,irls=8.04) z=8.6mm alp=0.74 sc=6.64 bn=10.1
+[M1_v3_mh_irls_ctx_p0p1_ow03 Ep 06/35] (25.7s) tr=1.467(n=0.0465,z=0.0159,irls=0.311) | val n=5.49(p50=2.04,irls=7.17) z=8.4mm alp=0.74 sc=6.33 bn=10.6 *BEST*
+[M1_v3_mh_irls_ctx_p0p1_ow03 Ep 10/35] (25.8s) tr=1.395(n=0.0439,z=0.0149,irls=0.284) | val n=6.88(p50=2.18,irls=6.95) z=8.4mm alp=0.75 sc=7.72 bn=9.9
+[M1_v3_mh_irls_ctx_p0p1_ow03 Ep 15/35] (25.8s) tr=1.445(n=0.0499,z=0.0153,irls=0.268) | val n=4.89(p50=1.95,irls=7.06) z=8.8mm alp=0.75 sc=5.77 bn=9.6 *BEST*
+[M1_v3_mh_irls_ctx_p0p1_ow03 Ep 20/35] (25.8s) tr=1.385(n=0.0460,z=0.0152,irls=0.253) | val n=6.55(p50=2.11,irls=7.23) z=8.8mm alp=0.75 sc=7.43 bn=8.4
+[M1_v3_mh_irls_ctx_p0p1_ow03 Ep 25/35] (25.9s) tr=1.375(n=0.0500,z=0.0134,irls=0.248) | val n=5.88(p50=2.12,irls=6.90) z=8.7mm alp=0.75 sc=6.75 bn=7.6
+[M1_v3_mh_irls_ctx_p0p1_ow03 Ep 30/35] (25.5s) tr=1.214(n=0.0371,z=0.0147,irls=0.263) | val n=6.39(p50=2.16,irls=7.09) z=8.9mm alp=0.75 sc=7.28 bn=7.8
+[M1_v3_mh_irls_ctx_p0p1_ow03 Ep 35/35] (25.4s) tr=1.199(n=0.0399,z=0.0128,irls=0.247) | val n=5.42(p50=2.14,irls=6.85) z=9.2mm alp=0.75 sc=6.34 bn=8.1
+FINISHED M1_v3_mh_irls_ctx_p0p1_ow03: best_ep=15, best_score=5.770, ckpt=/home/lc/桌面/work/cotton_plane_reg/checkpoints_v3_mh_irls/M1_v3_mh_irls_ctx_p0p1_ow03_best.pt

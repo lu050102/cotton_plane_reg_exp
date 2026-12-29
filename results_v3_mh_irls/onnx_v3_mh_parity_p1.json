@@ -1,0 +1,11 @@
+{
+  "encoder_onnx": "/home/lc/\u684c\u9762/work/cotton_plane_reg/checkpoints_v3_mh_irls/m1_v3_mh_irls_ctx_image_encoder.onnx",
+  "head_onnx": "/home/lc/\u684c\u9762/work/cotton_plane_reg/checkpoints_v3_mh_irls/m1_v3_mh_irls_ctx_instance_head.onnx",
+  "single_file_opset17": true,
+  "encoder_mb": 2.67,
+  "head_mb": 9.61,
+  "fp32_parity_enc_max_abs": 5.7220458984375e-06,
+  "fp32_parity_head_max_abs": 4.76837158203125e-06,
+  "zero_point_finite": true,
+  "latency_m12_total_ms": 8.356
+}

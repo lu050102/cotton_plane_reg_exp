@@ -1,0 +1,16 @@
+Using device: cuda (NVIDIA GeForce RTX 5060 Laptop GPU)
+[INFO] data/real_v13_curated 未检测到，自动以纯 500 帧独立模式运行（仅使用 vendor_batch1_500_recentered）。
+[INFO] warmstart: 2 new P0/P1 params randomly initialized (output projs zero-init).
+=== TRAINING M1_v3_mh_irls_ctx_p2 (frames/ep=339, epochs=35, lr_bb=3e-05, lr_head=0.00015) ===
+[M1_v3_mh_irls_ctx_p2 Ep 01/35] (26.1s) tr=2.896(n=0.0524,z=0.0171,irls=0.309) | val n=6.26(p50=2.15,irls=7.18) z=8.4mm alp=0.75 sc=7.10 bn=18.3 *BEST*
+[M1_v3_mh_irls_ctx_p2 Ep 02/35] (25.7s) tr=2.827(n=0.0477,z=0.0166,irls=0.303) | val n=6.16(p50=2.10,irls=7.01) z=8.3mm alp=0.75 sc=6.99 bn=18.0 *BEST*
+[M1_v3_mh_irls_ctx_p2 Ep 03/35] (25.5s) tr=2.898(n=0.0526,z=0.0165,irls=0.321) | val n=5.91(p50=2.15,irls=6.98) z=8.5mm alp=0.75 sc=6.76 bn=16.2 *BEST*
+[M1_v3_mh_irls_ctx_p2 Ep 05/35] (25.7s) tr=2.899(n=0.0527,z=0.0170,irls=0.297) | val n=6.12(p50=2.21,irls=7.13) z=8.3mm alp=0.75 sc=6.95 bn=16.3
+[M1_v3_mh_irls_ctx_p2 Ep 07/35] (25.7s) tr=2.824(n=0.0477,z=0.0166,irls=0.302) | val n=5.68(p50=2.12,irls=7.05) z=8.3mm alp=0.75 sc=6.51 bn=17.4 *BEST*
+[M1_v3_mh_irls_ctx_p2 Ep 10/35] (25.5s) tr=2.776(n=0.0484,z=0.0152,irls=0.275) | val n=5.52(p50=2.12,irls=7.14) z=8.3mm alp=0.75 sc=6.35 bn=15.4 *BEST*
+[M1_v3_mh_irls_ctx_p2 Ep 15/35] (26.1s) tr=2.621(n=0.0391,z=0.0146,irls=0.311) | val n=5.66(p50=2.16,irls=7.21) z=8.3mm alp=0.75 sc=6.50 bn=12.1
+[M1_v3_mh_irls_ctx_p2 Ep 20/35] (25.8s) tr=2.741(n=0.0529,z=0.0142,irls=0.296) | val n=7.34(p50=2.29,irls=7.52) z=8.6mm alp=0.75 sc=8.19 bn=13.5
+[M1_v3_mh_irls_ctx_p2 Ep 25/35] (26.3s) tr=2.711(n=0.0535,z=0.0132,irls=0.322) | val n=6.84(p50=2.25,irls=7.18) z=8.7mm alp=0.75 sc=7.71 bn=11.3
+[M1_v3_mh_irls_ctx_p2 Ep 30/35] (24.7s) tr=2.615(n=0.0451,z=0.0141,irls=0.320) | val n=6.54(p50=2.19,irls=7.07) z=8.8mm alp=0.75 sc=7.42 bn=10.6
+[M1_v3_mh_irls_ctx_p2 Ep 35/35] (26.0s) tr=2.578(n=0.0450,z=0.0138,irls=0.316) | val n=6.76(p50=2.32,irls=7.70) z=8.9mm alp=0.75 sc=7.66 bn=11.2
+FINISHED M1_v3_mh_irls_ctx_p2: best_ep=10, best_score=6.353, ckpt=/home/lc/桌面/work/cotton_plane_reg/checkpoints_v3_mh_irls/M1_v3_mh_irls_ctx_p2_best.pt

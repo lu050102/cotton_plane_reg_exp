@@ -1,0 +1,15 @@
+Using device: cuda (NVIDIA GeForce RTX 5060 Laptop GPU)
+[INFO] data/real_v13_curated 未检测到，自动以纯 500 帧独立模式运行（仅使用 vendor_batch1_500_recentered）。
+=== TRAINING M1_v3_mh_irls_ctx_p0p1_hub (frames/ep=339, epochs=35, lr_bb=3e-05, lr_head=0.00015) ===
+[M1_v3_mh_irls_ctx_p0p1_hub Ep 01/35] (27.0s) tr=1.543(n=0.0490,z=0.0165,irls=0.458) | val n=5.64(p50=2.49,irls=7.26) z=8.7mm alp=0.78 sc=6.51 bn=13.9 *BEST*
+[M1_v3_mh_irls_ctx_p0p1_hub Ep 05/35] (26.2s) tr=1.533(n=0.0504,z=0.0160,irls=0.430) | val n=6.45(p50=2.41,irls=7.20) z=8.5mm alp=0.77 sc=7.30 bn=10.6
+[M1_v3_mh_irls_ctx_p0p1_hub Ep 07/35] (25.9s) tr=1.530(n=0.0483,z=0.0167,irls=0.439) | val n=5.46(p50=2.32,irls=7.23) z=8.9mm alp=0.77 sc=6.35 bn=11.2 *BEST*
+[M1_v3_mh_irls_ctx_p0p1_hub Ep 09/35] (25.7s) tr=1.480(n=0.0458,z=0.0163,irls=0.439) | val n=5.17(p50=2.16,irls=7.05) z=8.6mm alp=0.77 sc=6.03 bn=10.8 *BEST*
+[M1_v3_mh_irls_ctx_p0p1_hub Ep 10/35] (26.2s) tr=1.485(n=0.0492,z=0.0157,irls=0.386) | val n=6.66(p50=2.29,irls=7.03) z=8.8mm alp=0.77 sc=7.54 bn=10.0
+[M1_v3_mh_irls_ctx_p0p1_hub Ep 12/35] (25.8s) tr=1.403(n=0.0414,z=0.0158,irls=0.405) | val n=4.77(p50=2.25,irls=7.08) z=9.0mm alp=0.78 sc=5.67 bn=10.1 *BEST*
+[M1_v3_mh_irls_ctx_p0p1_hub Ep 15/35] (26.5s) tr=1.492(n=0.0482,z=0.0161,irls=0.391) | val n=6.11(p50=2.24,irls=7.19) z=8.7mm alp=0.78 sc=6.98 bn=9.9
+[M1_v3_mh_irls_ctx_p0p1_hub Ep 20/35] (26.5s) tr=1.494(n=0.0493,z=0.0160,irls=0.381) | val n=6.61(p50=2.31,irls=7.01) z=8.7mm alp=0.78 sc=7.49 bn=8.8
+[M1_v3_mh_irls_ctx_p0p1_hub Ep 25/35] (25.8s) tr=1.481(n=0.0497,z=0.0164,irls=0.337) | val n=6.81(p50=2.19,irls=7.11) z=8.7mm alp=0.78 sc=7.68 bn=9.0
+[M1_v3_mh_irls_ctx_p0p1_hub Ep 30/35] (24.7s) tr=1.413(n=0.0455,z=0.0154,irls=0.344) | val n=6.98(p50=2.19,irls=6.91) z=9.0mm alp=0.78 sc=7.88 bn=8.8
+[M1_v3_mh_irls_ctx_p0p1_hub Ep 35/35] (24.6s) tr=1.268(n=0.0363,z=0.0154,irls=0.349) | val n=5.71(p50=2.24,irls=6.90) z=8.9mm alp=0.77 sc=6.60 bn=9.2
+FINISHED M1_v3_mh_irls_ctx_p0p1_hub: best_ep=12, best_score=5.668, ckpt=/home/lc/桌面/work/cotton_plane_reg/checkpoints_v3_mh_irls/M1_v3_mh_irls_ctx_p0p1_hub_best.pt

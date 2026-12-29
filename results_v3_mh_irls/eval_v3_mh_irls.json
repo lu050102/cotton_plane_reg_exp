@@ -1,0 +1,82 @@
+{
+  "created_at": "2026-12-29 10:28:20",
+  "models": {
+    "M1_v3_mh_irls_ctx": {
+      "ckpt": "/home/lc/\u684c\u9762/work/cotton_plane_reg/checkpoints_v3_mh_irls/M1_v3_mh_irls_ctx_best.pt",
+      "sha256": "de78426bf7958143fa2a1b885c9011102ba95cb9234e63e18f124939686fe673"
+    },
+    "M1_v3_mh_irls_ctx (IRLS-only)": {
+      "ckpt": "/home/lc/\u684c\u9762/work/cotton_plane_reg/checkpoints_v3_mh_irls/M1_v3_mh_irls_ctx_best.pt"
+    },
+    "RANSAC-3D": {
+      "ckpt": null
+    }
+  },
+  "suites": {
+    "vendor500_test_recentered": {
+      "M1_v3_mh_irls_ctx": {
+        "n_reg": 2284,
+        "forward_calls": 26,
+        "ang_mean_deg": 5.37,
+        "ang_p50_deg": 2.719,
+        "ang_p90_deg": 8.556,
+        "ang_p95_deg": 15.779,
+        "ang_lt_3deg_pct": 54.82,
+        "ang_lt_5deg_pct": 76.88,
+        "z_mae_mm": 16.04,
+        "z_p50_mm": 6.21,
+        "z_p95_mm": 50.18,
+        "z_bias_mm": 3.93,
+        "z_lt_20mm_pct": 82.31,
+        "body_p50_mm": 16.07,
+        "mean_alpha": 0.815,
+        "valid_f1": 0.9945,
+        "valid_auroc": 0.7623,
+        "passA_pct": 99.08,
+        "fpB_pct": 100.0
+      },
+      "M1_v3_mh_irls_ctx (IRLS-only)": {
+        "n_reg": 2284,
+        "forward_calls": 26,
+        "ang_mean_deg": 5.703,
+        "ang_p50_deg": 2.741,
+        "ang_p90_deg": 8.422,
+        "ang_p95_deg": 16.203,
+        "ang_lt_3deg_pct": 54.25,
+        "ang_lt_5deg_pct": 76.31,
+        "z_mae_mm": 15.22,
+        "z_p50_mm": 4.36,
+        "z_p95_mm": 48.91,
+        "z_bias_mm": 3.66,
+        "z_lt_20mm_pct": 87.3,
+        "body_p50_mm": 12.5,
+        "mean_alpha": 0.815,
+        "valid_f1": 0.9945,
+        "valid_auroc": 0.7623,
+        "passA_pct": 99.08,
+        "fpB_pct": 100.0
+      },
+      "RANSAC-3D": {
+        "n_reg": 2284,
+        "forward_calls": 2288,
+        "ang_mean_deg": 6.134,
+        "ang_p50_deg": 2.808,
+        "ang_p90_deg": 9.367,
+        "ang_p95_deg": 19.176,
+        "ang_lt_3deg_pct": 52.76,
+        "ang_lt_5deg_pct": 75.48,
+        "z_mae_mm": 15.78,
+        "z_p50_mm": 4.8,
+        "z_p95_mm": 48.45,
+        "z_bias_mm": 4.52,
+        "z_lt_20mm_pct": 85.99,
+        "body_p50_mm": 10.75,
+        "mean_alpha": null,
+        "valid_f1": 0.9898,
+        "valid_auroc": 0.6043,
+        "passA_pct": 98.16,
+        "fpB_pct": 100.0
+      }
+    }
+  }
+}
