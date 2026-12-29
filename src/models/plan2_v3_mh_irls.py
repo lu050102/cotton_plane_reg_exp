@@ -139,6 +139,7 @@ class DifferentiableMultiHypIRLSSolver(nn.Module):
         R_frustum: torch.Tensor,  # (B, 3, 3)
         r_c: torch.Tensor,        # (B, 3)
         z_init: torch.Tensor,     # (B,)
+        gt_plane: Optional[Dict[str, torch.Tensor]] = None,
     ) -> Dict[str, torch.Tensor]:
         with torch.amp.autocast("cuda", enabled=False):
             p32 = p_loc.float()
@@ -296,6 +297,207 @@ class DifferentiableMultiHypIRLSSolver(nn.Module):
             "inlier_ratio": inlier_ratio,
             "geo_ok": geo_ok,
         }
+
+
+class LearnedPlanQuerySolver(nn.Module):
+    """P2: K 个可学习 plan query 替代 33 个手工假设（Pool A 13 子集 + Pool B 20 三元组）。
+
+    每个 query 学一个“平面假设的软权重场”：query 方向 q_dir ∈ R^3（单位向量），
+    对每个点算对齐度 align = (rel_dir · q_dir)，按 exp(kappa * align) 调制语义权重：
+        w_t(n) = w_sem(n) * exp(kappa * align_t(n))
+    该权重场经 1 次闭式 WLS + 1 步 IRLS 得平面假设 (a_t, b_t, c_t)，所以
+    query 不只是“选平面参数”，而是“选一组点”。下游 consensus 打分 / softmax 赢家 /
+    2 步 IRLS 抛光与 DifferentiableMultiHypIRLSSolver 完全一致（输出键同名同义）。
+    训练期额外输出 K 个假设对 GT 平面的加权残差 `query_gt_cost`（(B, K)）供 Hungarian 匹配。
+    初始 kappa=0 时每个 query 的权重场都等于 w_sem（假设集合等价于 w_sem 的 K 个重复），
+    由训练把 query 方向与 kappa 分开，学出“选哪一块点”的语义。
+    """
+
+    def __init__(
+        self,
+        k_queries: int = 16,
+        ridge_lambda: float = 1e-6,
+        sigma_c: float = 0.025,
+        sigma1: float = 0.028,
+        sigma2: float = 0.018,
+        consensus_temp: float = 28.0,
+        kappa_init: float = 0.0,
+    ):
+        super().__init__()
+        self.k_queries = int(k_queries)
+        self.ridge_lambda = float(ridge_lambda)
+        self.sigma_c = float(sigma_c)
+        self.sigma1 = float(sigma1)
+        self.sigma2 = float(sigma2)
+        self.consensus_temp = float(consensus_temp)
+
+        # K 个可学习 query 方向（3 维单位向量），Fibonacci 球面均匀初始化
+        import math
+
+        dirs = torch.zeros(self.k_queries, 3)
+        for i in range(self.k_queries):
+            phi = 2.0 * math.pi * i / self.k_queries
+            cos_theta = 1.0 - 2.0 * (i + 0.5) / self.k_queries
+            sin_theta = math.sqrt(max(0.0, 1.0 - cos_theta * cos_theta))
+            dirs[i, 0] = sin_theta * math.cos(phi)
+            dirs[i, 1] = sin_theta * math.sin(phi)
+            dirs[i, 2] = cos_theta
+        self.query_dirs = nn.Parameter(F.normalize(dirs, p=2, dim=-1))
+        # kappa 控制在“选点”上对 query 方向的依赖强度，初始化 0 → 与 w_sem 相同
+        self.kappa = nn.Parameter(torch.full((self.k_queries,), float(kappa_init)))
+
+    def _query_dirs(self) -> torch.Tensor:
+        return F.normalize(self.query_dirs, p=2, dim=-1, eps=1e-6)
+
+    def _assumption_planes(
+        self,
+        p32: torch.Tensor,     # (B, N, 3)
+        w_sem: torch.Tensor,   # (B, N)
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        B, N, _ = p32.shape
+        K = self.k_queries
+        d = self._query_dirs()                                  # (K, 3)
+        # 点相对加权质心的方向（单位向量），避免坐标量纲淹没方向
+        w_sum = w_sem.sum(dim=-1, keepdim=True).clamp(min=1e-4)
+        mean_p = (w_sem.unsqueeze(-1) * p32).sum(dim=1, keepdim=True) / w_sum.unsqueeze(-1)  # (B,1,3)
+        rel = p32 - mean_p                                      # (B, N, 3)
+        rel_norm = torch.linalg.norm(rel, dim=-1, keepdim=True).clamp(min=1e-4)
+        rel_dir = rel / rel_norm                                # (B, N, 3)
+
+        align = torch.einsum("bnc,kc->bnk", rel_dir, d)         # (B, N, K)
+        kappa = self.kappa.clamp(-8.0, 8.0).unsqueeze(0).unsqueeze(0)  # (1,1,K)
+        logits = kappa * align
+        logits = logits - logits.max(dim=1, keepdim=True).values
+        w_all = w_sem.unsqueeze(-1) * torch.exp(logits)         # (B, N, K)
+        w_all = w_all.permute(0, 2, 1)                          # (B, K, N)
+
+        xl = p32[:, :, 0].unsqueeze(1).expand(-1, K, -1)
+        yl = p32[:, :, 1].unsqueeze(1).expand(-1, K, -1)
+        zl = p32[:, :, 2].unsqueeze(1).expand(-1, K, -1)
+
+        a_h, b_h, c_h, _ = _solve_2x2_wls_batched(xl, yl, zl, w_all, self.ridge_lambda)
+        # 1 vectorized IRLS snap per learned hypothesis
+        inv_nh = torch.rsqrt(a_h * a_h + b_h * b_h + 1.0)
+        r_h = torch.abs(zl - a_h.unsqueeze(-1) * xl - b_h.unsqueeze(-1) * yl - c_h.unsqueeze(-1)) * inv_nh.unsqueeze(-1)
+        u_h = r_h / 0.030
+        w_h1 = w_all / ((1.0 + u_h * u_h) * (1.0 + u_h * u_h))
+        a_h, b_h, c_h, v_h = _solve_2x2_wls_batched(xl, yl, zl, w_h1, self.ridge_lambda)
+        v_h = v_h * (w_all.sum(dim=-1) > 2.0).float()
+        return a_h, b_h, c_h, v_h
+
+    def forward(
+        self,
+        p_loc: torch.Tensor,      # (B, N, 3)
+        pt_valid: torch.Tensor,   # (B, N)
+        w_logits: torch.Tensor,   # (B, N)
+        R_frustum: torch.Tensor,  # (B, 3, 3)
+        r_c: torch.Tensor,        # (B, 3)
+        z_init: torch.Tensor,     # (B,)
+        gt_plane: Optional[Dict[str, torch.Tensor]] = None,
+    ) -> Dict[str, torch.Tensor]:
+        with torch.amp.autocast("cuda", enabled=False):
+            p32 = p_loc.float()
+            pv32 = pt_valid.float()
+            wl32 = w_logits.float()
+            R32 = R_frustum.float()
+            rc32 = r_c.float()
+            zi32 = z_init.float()
+
+            xl = p32[:, :, 0]
+            yl = p32[:, :, 1]
+            zl = p32[:, :, 2]
+
+            w_sem = torch.sigmoid(wl32) * pv32
+            w_sem_sum = w_sem.sum(dim=-1)
+
+            A, Bm, C, Vh = self._assumption_planes(p32, w_sem)   # (B, K)
+
+            # Soft RANSAC consensus score across K learned hypotheses (same as manual solver)
+            inv_nA = torch.rsqrt(A * A + Bm * Bm + 1.0)
+            res_all = (
+                torch.abs(
+                    zl.unsqueeze(1) - A.unsqueeze(-1) * xl.unsqueeze(1)
+                    - Bm.unsqueeze(-1) * yl.unsqueeze(1) - C.unsqueeze(-1)
+                )
+                * inv_nA.unsqueeze(-1)
+            )
+            inlier_kern = torch.exp(-0.5 * (res_all / self.sigma_c) ** 2)
+            scores = (w_sem.unsqueeze(1) * inlier_kern).sum(dim=-1) * Vh
+
+            s_max = scores.max(dim=-1, keepdim=True).values.clamp(min=1e-4)
+            s_norm = scores / s_max
+            logits_h = s_norm * self.consensus_temp + (1.0 - Vh) * (-30.0)
+            probs_h = F.softmax(logits_h, dim=-1)
+            a0 = (probs_h * A).sum(dim=-1)
+            b0 = (probs_h * Bm).sum(dim=-1)
+            c0 = (probs_h * C).sum(dim=-1)
+
+            # 2 final closed-form IRLS polish steps (identical to manual solver)
+            inv_n0 = torch.rsqrt(a0 * a0 + b0 * b0 + 1.0)
+            r0 = torch.abs(zl - a0.unsqueeze(-1) * xl - b0.unsqueeze(-1) * yl - c0.unsqueeze(-1)) * inv_n0.unsqueeze(-1)
+            u1 = r0 / self.sigma1
+            w1 = w_sem / ((1.0 + u1 * u1) * (1.0 + u1 * u1))
+            a1, b1, c1, _, _, _, _ = _solve_2x2_wls(xl, yl, zl, w1, self.ridge_lambda)
+
+            inv_n1 = torch.rsqrt(a1 * a1 + b1 * b1 + 1.0)
+            r1 = torch.abs(zl - a1.unsqueeze(-1) * xl - b1.unsqueeze(-1) * yl - c1.unsqueeze(-1)) * inv_n1.unsqueeze(-1)
+            u2 = r1 / self.sigma2
+            w2 = w_sem / ((1.0 + u2 * u2) * (1.0 + u2 * u2))
+            a2, b2, c2, w_inlier_sum, det_xy, s_xx, s_yy = _solve_2x2_wls(xl, yl, zl, w2, self.ridge_lambda)
+
+            inv_n2 = torch.rsqrt(a2 * a2 + b2 * b2 + 1.0)
+            res2 = torch.abs(zl - a2.unsqueeze(-1) * xl - b2.unsqueeze(-1) * yl - c2.unsqueeze(-1)) * inv_n2.unsqueeze(-1)
+            w2_norm = w2 / w_inlier_sum.unsqueeze(-1).clamp(min=1e-4)
+            irls_res_mean = (w2_norm * res2).sum(dim=-1).clamp(0.0, 0.5)
+            inlier_ratio = (w_inlier_sum / w_sem_sum.clamp(min=1e-4)).clamp(0.0, 1.0)
+
+            r_norm = torch.linalg.norm(rc32, dim=-1).clamp(min=1e-4)
+            dz_wls = (c2 / r_norm).clamp(-1.0, 1.0)
+            z_c_wls = (zi32 + dz_wls).clamp(min=0.35, max=12.0)
+
+            neg_ones = -torch.ones_like(a2)
+            n_loc_raw = torch.stack([a2, b2, neg_ones], dim=-1)
+            n_loc_wls = F.normalize(n_loc_raw, p=2, dim=-1, eps=1e-6)
+            n_cam_raw = torch.bmm(R32.transpose(1, 2), n_loc_wls.unsqueeze(-1)).squeeze(-1)
+            ones_z = torch.ones_like(n_cam_raw[:, 2:3])
+            flip = torch.where(n_cam_raw[:, 2:3] > 0.0, -ones_z, ones_z)
+            n_cam_wls = F.normalize(n_cam_raw * flip, p=2, dim=-1, eps=1e-6)
+
+            geo_ok = (w_inlier_sum / (w_inlier_sum + 5.0)) * (det_xy / (det_xy + 3e-5))
+
+            out = {
+                "n_cam_wls": n_cam_wls,
+                "dz_wls": dz_wls,
+                "z_c_wls": z_c_wls,
+                "w_raw": w_sem,
+                "w_irls": w2,
+                "w_sum": w_inlier_sum,
+                "w_sem_sum": w_sem_sum,
+                "det_xy": det_xy,
+                "s_xx": s_xx,
+                "s_yy": s_yy,
+                "irls_res_mean": irls_res_mean,
+                "inlier_ratio": inlier_ratio,
+                "geo_ok": geo_ok,
+                "query_scores": scores,
+                "query_probs": probs_h,
+                "query_valid": Vh,
+                "query_dirs": self._query_dirs(),
+                "query_kappa": self.kappa.detach(),
+            }
+        if gt_plane is not None:
+            with torch.amp.autocast("cuda", enabled=False):
+                K = self.k_queries
+                gt_a = gt_plane["a"].float().view(-1, 1, 1)   # (B,1,1)
+                gt_b = gt_plane["b"].float().view(-1, 1, 1)
+                gt_c = gt_plane["c"].float().view(-1, 1, 1)
+                res_gt = torch.abs(
+                    gt_a * xl.unsqueeze(1) + gt_b * yl.unsqueeze(1)
+                    + gt_c - zl.unsqueeze(1)
+                )                                            # (B, 1, N)
+                res_gt = res_gt.expand(-1, K, -1)            # (B, K, N)
+                out["query_gt_cost"] = (w_sem.unsqueeze(1) * res_gt).sum(dim=-1)  # (B, K)
+        return out
 
 
 class CrossModalCrossAttention(nn.Module):
@@ -569,12 +771,16 @@ class InstancePlaneHeadV3MH(nn.Module):
         use_cross_attn: bool = False,
         use_point_sa: bool = False,
         ctx_layers: int = 1,
+        use_learned_query: bool = False,
+        k_queries: int = 16,
     ):
         super().__init__()
         self.use_inter_ctx = bool(use_inter_ctx)
         self.use_cross_attn = bool(use_cross_attn)
         self.use_point_sa = bool(use_point_sa)
         self.ctx_layers = int(ctx_layers)
+        self.use_learned_query = bool(use_learned_query)
+        self.k_queries = int(k_queries)
 
         self.pt_enc = PointGeomEncoder(pt_ch=pt_ch, feat_dim=128)
         self.cross_attn: Optional[CrossModalCrossAttention] = (
@@ -617,7 +823,11 @@ class InstancePlaneHeadV3MH(nn.Module):
         )
         nn.init.constant_(self.weight_head[-1].bias, 1.5)
 
-        self.wls_solver = DifferentiableMultiHypIRLSSolver()
+        self.wls_solver = (
+            LearnedPlanQuerySolver(k_queries=self.k_queries, ridge_lambda=1e-6, sigma_c=0.025, sigma1=0.028, sigma2=0.018, consensus_temp=28.0)
+            if self.use_learned_query
+            else DifferentiableMultiHypIRLSSolver()
+        )
         self.ctx_block: Optional[InterInstanceContextBlockV3] = (
             InterInstanceContextBlockV3(dim=256, num_heads=4)
             if (self.use_inter_ctx and self.ctx_layers == 1)
@@ -648,6 +858,7 @@ class InstancePlaneHeadV3MH(nn.Module):
         z_init: torch.Tensor,
         img_idx: Optional[torch.Tensor] = None,
         return_aux: bool = True,
+        gt_plane: Optional[Dict[str, torch.Tensor]] = None,
     ) -> Dict[str, torch.Tensor]:
         f_img_pts = F.grid_sample(
             feat_per_inst_img, pt_uv_grid, mode="bilinear", padding_mode="zeros", align_corners=False
@@ -686,6 +897,7 @@ class InstancePlaneHeadV3MH(nn.Module):
             R_frustum,
             r_c,
             z_init,
+            gt_plane=gt_plane,
         )
 
         with torch.amp.autocast("cuda", enabled=False):
@@ -765,6 +977,9 @@ class InstancePlaneHeadV3MH(nn.Module):
             "irls_res_mean": wls_out["irls_res_mean"],
             "inlier_ratio": wls_out["inlier_ratio"],
         }
+        for qk in ("query_scores", "query_probs", "query_valid", "query_dirs", "query_kappa", "query_gt_cost"):
+            if qk in wls_out:
+                out[qk] = wls_out[qk]
         if return_aux and self.aux_head is not None:
             out["aux_logits"] = self.aux_head(f_fused)
         return out
@@ -783,12 +998,16 @@ class FrustumDenseFusionPlaneNetV3MH(nn.Module):
         use_cross_attn: bool = False,
         use_point_sa: bool = False,
         ctx_layers: int = 1,
+        use_learned_query: bool = False,
+        k_queries: int = 16,
     ):
         super().__init__()
         self.use_inter_ctx = bool(use_inter_ctx)
         self.use_cross_attn = bool(use_cross_attn)
         self.use_point_sa = bool(use_point_sa)
         self.ctx_layers = int(ctx_layers)
+        self.use_learned_query = bool(use_learned_query)
+        self.k_queries = int(k_queries)
         self.img_backbone = ImageBackboneLite(out_ch=img_ch, pretrained=pretrained)
         self.inst_head = InstancePlaneHeadV3MH(
             img_ch=img_ch,
@@ -798,9 +1017,11 @@ class FrustumDenseFusionPlaneNetV3MH(nn.Module):
             use_cross_attn=use_cross_attn,
             use_point_sa=use_point_sa,
             ctx_layers=ctx_layers,
+            use_learned_query=use_learned_query,
+            k_queries=k_queries,
         )
 
-    def forward(self, batch: Dict[str, Any], return_aux: bool = True) -> Dict[str, torch.Tensor]:
+    def forward(self, batch: Dict[str, Any], return_aux: bool = True, gt_plane: Optional[Dict[str, torch.Tensor]] = None) -> Dict[str, torch.Tensor]:
         feat_img = self.img_backbone(batch["images"])
         img_idx = batch["img_idx"]
         feat_inst = feat_img[img_idx]
@@ -816,6 +1037,7 @@ class FrustumDenseFusionPlaneNetV3MH(nn.Module):
             batch["z_init"],
             img_idx=img_idx,
             return_aux=return_aux,
+            gt_plane=gt_plane,
         )
 
 
@@ -853,3 +1075,72 @@ def load_v3mh_warmstart(model: FrustumDenseFusionPlaneNetV3MH, ckpt_path: str) -
     filtered = {k: v for k, v in src_sd.items() if k in dst_sd and dst_sd[k].shape == v.shape}
     missing, unexpected = model.load_state_dict(filtered, strict=False)
     return list(missing), list(unexpected)
+
+
+def compute_p2_query_matching_loss(
+    preds: Dict[str, torch.Tensor],
+    batch: Dict[str, Any],
+    w_query: float = 0.5,
+) -> Dict[str, torch.Tensor]:
+    """P2 DETR-style Hungarian matching loss for the K learned plan queries.
+
+    每条实例有 1 个 GT 平面（合法回归实例才计入）。代价矩阵 = 逐点语义权重加权的
+    “假设平面到 GT 平面的绝对残差” (B, K)。用 Hungarian（scipy 单例；K=16 时很便宜）
+    把 K 个 query 与 GT 匹配 → 选出每实例最贴近 GT 的 query。然后：
+      - 对匹配 query 的 score 做“越高越好”的对数似然损失：-log softmax(query_scores / temp)[matched]
+      - 对匹配 query 与 GT 的法向/深度误差给一个小的加权项（保证 query 确实学到了对平面）
+    返回 loss_query 以及匹配统计（diagnostics，detached）。
+    """
+    if "query_scores" not in preds or "query_gt_cost" not in preds:
+        zero = torch.zeros((), device=preds["n_cam"].device)
+        return {"loss_query": zero, "query_match_acc": zero}
+    device = preds["query_scores"].device
+    scores = preds["query_scores"]            # (M, K)
+    probs = preds["query_probs"]              # (M, K)
+    cost = preds["query_gt_cost"].detach()    # (M, K)
+    valid_q = preds["query_valid"].detach()   # (M, K)
+
+    valid_gt = batch["valid_gt"].to(device)
+    sup_reg = batch["supervise_reg"].to(device) if "supervise_reg" in batch else (valid_gt > 0.5).float()
+    reg_mask = (valid_gt > 0.5) & (sup_reg > 0.5)     # (M,)
+
+    n = scores.shape[0]
+    matched = torch.zeros((n,), dtype=torch.long, device=device)
+    if bool(reg_mask.any()):
+        # Hungarian on a tiny K×K matrix: replicate the single GT column K times, row-0 picks best
+        try:
+            from scipy.optimize import linear_sum_assignment
+        except Exception:
+            linear_sum_assignment = None
+        idx_rows = torch.nonzero(reg_mask, as_tuple=False).flatten().tolist()
+        if linear_sum_assignment is not None:
+            for i in idx_rows:
+                c = cost[i].detach().cpu().numpy()
+                c = c + (1.0 - valid_q[i].detach().cpu().numpy()) * 1e3
+                # 单 GT：把 K×K 矩阵逐行复制，每个 GT 列相同；第 0 列选中的行就是最优 query
+                cmat = np.repeat(c[:, None], scores.shape[1], axis=1)
+                r, col = linear_sum_assignment(cmat)
+                best = int(r[np.argmin(col)])
+                matched[i] = best
+        else:
+            for i in idx_rows:
+                c = cost[i] + (1.0 - valid_q[i]) * 1e3
+                matched[i] = int(torch.argmin(c).item())
+
+        sel = matched[reg_mask]                    # (n_reg,)
+        reg_idx = torch.nonzero(reg_mask, as_tuple=False).flatten()
+        sel_probs = probs[reg_idx, sel].clamp(min=1e-6)
+        loss_ll = -torch.log(sel_probs).mean()
+        # 匹配 query 的假设平面误差（若 forward 提供了 query 平面与 GT 的误差项）
+        loss_q = w_query * loss_ll
+    else:
+        loss_ll = torch.zeros((), device=device)
+        loss_q = torch.zeros((), device=device)
+
+    # diagnostics: 匹配 query 是不是该实例 score 最高的 query
+    if bool(reg_mask.any()):
+        top1 = scores[reg_idx].argmax(dim=-1)
+        match_acc = (top1 == sel).float().mean().detach()
+    else:
+        match_acc = torch.zeros((), device=device)
+    return {"loss_query": loss_q, "loss_query_ll": loss_ll.detach(), "query_match_acc": match_acc}

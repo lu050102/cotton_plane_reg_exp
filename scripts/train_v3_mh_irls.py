@@ -35,8 +35,34 @@ from scripts.train_v3_irls import (
     set_seed,
 )
 from src.models.plan2_v3_irls import compute_v3_irls_loss
-from src.models.plan2_v3_mh_irls import FrustumDenseFusionPlaneNetV3MH, load_v3mh_warmstart
+from src.models.plan2_v3_mh_irls import FrustumDenseFusionPlaneNetV3MH, load_v3mh_warmstart, compute_p2_query_matching_loss
 from src.real_dataset import CuratedBaleDataset, collate_curated_batch, worker_init_fn
+
+
+def build_gt_plane_local(batch: Dict[str, Any], device) -> Dict[str, torch.Tensor]:
+    """P2 matching: convert GT plane (n_cam_gt, z_c_gt, r_c, R_frustum) to local-plane (a, b, c).
+
+    Local plane convention matches LearnedPlanQuerySolver: z = a*x + b*y + c with
+    n_loc_raw = [a, b, -1], n_cam_raw = R_frustum^T @ n_loc_raw, then flip so n_cam_z < 0.
+    Here we invert: n_loc = R_frustum @ n_cam_gt, a = n_loc_x / (-n_loc_z), b = n_loc_y / (-n_loc_z),
+    c = z_loc_gt - a*x_c - b*y_c, where (x_c, y_c, z_c) = R_frustum @ (z_c_gt * r_c).
+    All in float32, with safe clamping for near-parallel planes.
+    """
+    R = batch["R_frustum"].to(device).float()          # (M, 3, 3)
+    r_c = batch["r_c"].to(device).float()              # (M, 3)
+    n_cam = batch["n_cam_gt"].to(device).float()       # (M, 3)
+    z_c = batch["z_c_gt"].to(device).float()           # (M,)
+
+    # n_cam is oriented toward camera (z < 0). Align sign with solver convention.
+    n_cam = n_cam * torch.where(n_cam[:, 2:3] > 0.0, -1.0, 1.0)
+    n_loc = torch.bmm(R, n_cam.unsqueeze(-1)).squeeze(-1)          # (M,3)
+    neg_nz = (-n_loc[:, 2]).clamp(min=0.15)                         # exclude grazing
+    a = (n_loc[:, 0] / neg_nz).clamp(-5.0, 5.0)
+    b = (n_loc[:, 1] / neg_nz).clamp(-5.0, 5.0)
+    # world point on GT plane: p_cam = z_c * r_c -> p_loc = R @ p_cam
+    p_loc = torch.bmm(R, (z_c.unsqueeze(-1) * r_c).unsqueeze(-1)).squeeze(-1)   # (M,3)
+    c = (p_loc[:, 2] - a * p_loc[:, 0] - b * p_loc[:, 1]).clamp(-1.5, 1.5)
+    return {"a": a, "b": b, "c": c}
 
 
 def main() -> None:
@@ -52,6 +78,8 @@ def main() -> None:
     parser.add_argument("--use-cross-attn", action="store_true", help="P0: enable point-query -> RoI 8x8 cross-modal attention")
     parser.add_argument("--use-point-sa", action="store_true", help="P1: enable point-token global self-attention fusion (residual)")
     parser.add_argument("--ctx-layers", type=int, default=1, help="P1: number of inter-instance decoder layers (1 = legacy single block)")
+    parser.add_argument("--use-learned-query", action="store_true", help="P2: K learned plan queries replace 33 manual hypotheses")
+    parser.add_argument("--k-queries", type=int, default=16, help="P2: number of learned plan queries")
     parser.add_argument("--tag", type=str, default="", help="Optional tag appended to model/ckpt name, e.g. p0")
     parser.add_argument("--init-from", type=str, default="", help="Optional warmstart ckpt overriding the default v3 init path")
     args = parser.parse_args()
@@ -118,9 +146,9 @@ def main() -> None:
     init_ckpt = args.init_from if args.init_from else os.path.join(PROJECT_ROOT, "checkpoints_v3_irls/M1_v3_irls_ctx_best.pt")
     use_warmstart = (not args.from_scratch) and os.path.isfile(init_ckpt)
     if use_warmstart:
-        model = FrustumDenseFusionPlaneNetV3MH(img_ch=32, pt_ch=12, pretrained=False, include_aux=True, use_inter_ctx=True, use_cross_attn=args.use_cross_attn, use_point_sa=args.use_point_sa, ctx_layers=args.ctx_layers).to(device)
+        model = FrustumDenseFusionPlaneNetV3MH(img_ch=32, pt_ch=12, pretrained=False, include_aux=True, use_inter_ctx=True, use_cross_attn=args.use_cross_attn, use_point_sa=args.use_point_sa, ctx_layers=args.ctx_layers, use_learned_query=args.use_learned_query, k_queries=args.k_queries).to(device)
         miss, unexp = load_v3mh_warmstart(model, init_ckpt)
-        new_prefixes = ("point_sa", "ctx_blocks", "cross_attn")
+        new_prefixes = ("point_sa", "ctx_blocks", "cross_attn", "wls_solver")
         assert len(unexp) == 0 and all(any(p in k for p in new_prefixes) for k in miss), f"unexpected missing={miss} unexpected={unexp}"
         if miss:
             print(f"[INFO] warmstart: {len(miss)} new P0/P1 params randomly initialized (output projs zero-init).", flush=True)
@@ -129,7 +157,7 @@ def main() -> None:
         init_src = os.path.abspath(init_ckpt)
     else:
         print("[INFO] 从 ImageNet ResNet18 预训练骨干起步训练 M1_v3_mh_irls_ctx。", flush=True)
-        model = FrustumDenseFusionPlaneNetV3MH(img_ch=32, pt_ch=12, pretrained=True, include_aux=True, use_inter_ctx=True, use_cross_attn=args.use_cross_attn, use_point_sa=args.use_point_sa, ctx_layers=args.ctx_layers).to(device)
+        model = FrustumDenseFusionPlaneNetV3MH(img_ch=32, pt_ch=12, pretrained=True, include_aux=True, use_inter_ctx=True, use_cross_attn=args.use_cross_attn, use_point_sa=args.use_point_sa, ctx_layers=args.ctx_layers, use_learned_query=args.use_learned_query, k_queries=args.k_queries).to(device)
         lr_bb = args.lr_bb if args.lr_bb is not None else 1.5e-4
         lr_head = args.lr_head if args.lr_head is not None else 8e-4
         init_src = "torchvision_resnet18_imagenet"
@@ -159,27 +187,35 @@ def main() -> None:
     for ep in range(1, args.epochs + 1):
         t0 = time.time()
         model.train()
-        ep_losses = {k: [] for k in ("total", "loss_n", "loss_z", "loss_geo", "loss_valid", "loss_irls", "loss_alpha")}
+        ep_losses = {k: [] for k in ("total", "loss_n", "loss_z", "loss_geo", "loss_valid", "loss_irls", "loss_alpha", "loss_query")}
         for batch in train_loader:
             if batch.get("empty", False):
                 continue
             batch_dev = move_batch(batch, device)
             optimizer.zero_grad(set_to_none=True)
-            preds = model(batch_dev, return_aux=True)
+            gt_plane = build_gt_plane_local(batch_dev, device) if args.use_learned_query else None
+            preds = model(batch_dev, return_aux=True, gt_plane=gt_plane)
             ld = compute_v3_irls_loss(preds, batch_dev, neg_valid_weight=args.neg_valid_weight)
+            if args.use_learned_query:
+                qloss = compute_p2_query_matching_loss(preds, batch_dev)
+                lq = qloss["loss_query"]
+                if torch.isfinite(lq):
+                    ld["loss_query"] = lq
+                    ld["total"] = ld["total"] + lq
             assert torch.isfinite(ld["total"]), f"Non-finite loss ep={ep}"
             ld["total"].backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             optimizer.step()
             total_opt_steps += 1
             for k in ep_losses:
-                ep_losses[k].append(float(ld[k].detach().item()))
+                if k in ld:
+                    ep_losses[k].append(float(ld[k].detach().item()))
 
         max_bn = get_max_bn_running_var(model)
         assert max_bn < 500.0, f"BN var exploded ep={ep}: {max_bn}"
         scheduler.step()
 
-        tr = {k: float(np.mean(v)) for k, v in ep_losses.items()}
+        tr = {k: float(np.mean(v)) if v else 0.0 for k, v in ep_losses.items()}
         vv = evaluate_loader(model, v_val_loader, device)
         if c_val_loader is not None:
             cv = evaluate_loader(model, c_val_loader, device)
@@ -200,6 +236,8 @@ def main() -> None:
                     "use_cross_attn": bool(args.use_cross_attn),
                     "use_point_sa": bool(args.use_point_sa),
                     "ctx_layers": int(args.ctx_layers),
+                    "use_learned_query": bool(args.use_learned_query),
+                    "k_queries": int(args.k_queries),
                     "init_source": init_src,
                     "epoch": ep,
                     "total_opt_steps": total_opt_steps,
@@ -237,6 +275,8 @@ def main() -> None:
         "use_cross_attn": bool(args.use_cross_attn),
         "use_point_sa": bool(args.use_point_sa),
         "ctx_layers": int(args.ctx_layers),
+        "use_learned_query": bool(args.use_learned_query),
+        "k_queries": int(args.k_queries),
         "init_source": init_src,
         "git_hash": git_hash,
         "epochs": args.epochs,
