@@ -14,6 +14,7 @@
 | `p2-learned-plan-query` | P2：可学习 plan query（K=16 个 query 代替 33 个手工假设 + Hungarian 匹配） |
 | `p0p1-combo` | P0+P1 同时开（`--use-cross-attn --use-point-sa --ctx-layers 2`） |
 | `p3-outlier-pairwise-ranking` | 离群点 pairwise ranking 实验（w_outlier 之后；只约束权重相对次序，见 LOG.md） |
+| `p4-robust-kernel-solver` | 求解器鲁棒核（huber/tukey，不碰 weight_head；见 LOG.md P4） |
 
 ## 测试集结果（101 帧，n_reg=2284）
 
@@ -24,6 +25,10 @@
 | P1 | 4.90° | 2.76° | 13.92° | 54.7% | 15.90mm | 0.9985 | 0.7703 | 0.6709 | 0.8631 | 0.6552 |
 | P2 | 7.45° | 3.71° | 28.04° | 42.2% | 18.40mm | 0.9989 | 0.7211 | 0.7180 | 0.7914 | 0.5315 |
 | P0P1 | 4.90° | 2.71° | 12.92° | 55.4% | 15.90mm | 0.9991 | 0.8021 | 0.6918 | 0.8490 | 0.6414 |
+| P0P1 + tukey 核 c1.5（不重训） | 4.84° | 2.64° | 13.10° | 56.4% | 15.80mm | 0.9991 | 0.8021 | 0.6918 | 0.8490 | 0.6414 |
+| P0P1 + huber 核重训（c1.5） | 5.58° | 3.46° | 14.28° | 43.2% | 17.68mm | 0.9987 | 0.6755 | 0.7432 | 0.8050 | 0.4867 |
+
+> 离群点四条路线（w_thr 推理硬剔除 / w_outlier 训练压 0 / w_rank 排序 / P4 求解器鲁棒核）结论一致：都不如 P0P1 基线，**均不采用**；详见 LOG.md。上表 tukey c1.5 在法向均值/z/bp50 上略好 0.06°/0.14mm/0.2，但 P95 反升 0.18°、bad 组占比 23.7% 不变，属噪声量级。
 
 ## P0+P1（`p0p1-combo`）
 
@@ -107,6 +112,22 @@
 - **结论：不采用**。pt_w_auroc +0.115（0.69→0.81）、bad 组 25.6%→13.0%、Q4 的 P95 38.98→32.27°，但 good 组 3.72→4.35°、valid_auroc −0.145、法向/P95 仍不如基线。rank 损失经 `weight_head` 的共享特征回传，连带把 valid 头与法向回归带偏。
 - **三次离群点尝试（w_thr / w_outlier / w_rank）结论一致**：都改不动整体指标，根因是动了 `weight_head` 的共享表示。再试应换路线：求解器里用鲁棒核或独立的权重重加权模块。详见 `docs/experiments/LOG.md`。
 
+## 求解器鲁棒核（`p4-robust-kernel-solver`，2026-12-29，失败）
+
+- 动机：前三次离群点尝试都动了 `weight_head` 的共享表示。本轮**不碰 weight_head、不改训练损失**，只在求解器 IRLS 的闭式抛光里换核函数。
+- 实现：`src/models/plan2_v3_mh_irls.py` 新增 `_robust_kernel(u, kernel, c)`：`cauchy`（基线，`1/(1+u^2)^2`，c=1 与原式等价）/ `huber`（u≤c 取 1 否则 c/u）/ `tukey`（u<c 时 `(1-(u/c)^2)^2`，≥c 置 0）。两个求解器（`DifferentiableMultiHypIRLSSolver`、`LearnedPlanQuerySolver`）的 2 步 IRLS 改为 `robust_iters` 次循环（默认 2、同基线）；核参数走环境变量 `CP_RL_{KERNEL,ITERS,S1,S2,C}`，构造参数同名透传，ckpt 记录这些值。默认 `cauchy` 时与前版**逐位一致**（单测已验）。
+- 训练：`--robust-kernel huber --robust-c 1.5 --tag p0p1_hub`（warmstart 自 P0P1，35 轮，best_ep=12, val n=4.77, sc 5.668），权重 `checkpoints_v3_mh_irls/M1_v3_mh_irls_ctx_p0p1_hub_best.pt`。
+- 评测：`scripts/eval_rk_compare.py` → `results_v3_mh_irls/eval_p0p1_rk_compare.json`；不重训核参数扫描 → `results_v3_mh_irls/rk_env_scan.json`。
+
+  | 模型 | 法向均值 | P95 | z MAE | bp50 | valid_auroc | pt_w_auroc |
+  |---|---|---|---|---|---|---|
+  | P0P1 基线 | **4.90°** | **12.92°** | 15.94 | 15.4 | **0.8021** | 0.6918 |
+  | P0P1_hub 重训 | 5.58° | 14.28° | 17.68 | 17.3 | 0.6755 | 0.7432 |
+  | P0P1 + huber c1.0（不重训） | 5.95° | 15.07° | 17.38 | 16.4 | 0.8025 | 0.6918 |
+  | P0P1 + tukey c1.5（不重训） | 4.84° | 13.10° | 15.80 | 15.2 | 0.8021 | 0.6918 |
+
+- **结论：不采用**。huber 无论 c 何值、重训与否都全面变差（放宽离群权重指数反而让 outliers 重新影响 WLS）；tukey c1.5 只有 −0.06° 的均值/深度微动，P95 反升、valid_auroc/权重指标不变、bad 组占比 23.7% 不动，属噪声量级。四次离群点尝试共同指向：**问题不在求解器权函数（Cauchy^2 已压得很狠），而在 weight_head 对车身/背景点的语义判别本身**——要动需从输入/特征/标签侧补可分性。
+
 ## 训练期离群点权重抑制（w_outlier，2026-12-29，失败）
 
 - 动机：因果链同上——权重头没把离群点判低（66.8% 权重≥0.5）→ 在训练损失里对“真离群点”额外加 BCE 压权重到 0。
@@ -138,4 +159,9 @@ python scripts/train_v3_mh_irls.py --epochs 35 --batch-size 2 --use-cross-attn -
 python scripts/eval_p0_compare.py    # P1: eval_p1_compare.py  P2: eval_p2_compare.py  五方: eval_p0p1_compare.py
 # ONNX 导出（P0P1）
 python scripts/export_and_vis_v3_mh_irls.py --tag p0p1 --use-cross-attn --use-point-sa --ctx-layers 2
+# P4 求解器鲁棒核（huber 重训；tukey 可直接在 P0P1 权重上套，不重训）
+python scripts/train_v3_mh_irls.py --epochs 35 --batch-size 4 --use-cross-attn --use-point-sa --ctx-layers 2 \
+  --robust-kernel huber --robust-c 1.5 --tag p0p1_hub \
+  --init-from checkpoints_v3_mh_irls/M1_v3_mh_irls_ctx_p0p1_best.pt
+python scripts/eval_rk_compare.py      # → eval_p0p1_rk_compare.json（含 base / hub / 不重训 tukey c1.5）
 ```

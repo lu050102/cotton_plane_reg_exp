@@ -6,6 +6,47 @@
 
 ---
 
+## 2026-12-29 · P4 求解器鲁棒核（分支 `p4-robust-kernel-solver`，不碰 weight_head，失败但有信息）
+
+- **分支隔离**：新建分支 `p4-robust-kernel-solver`（从 `p3-outlier-pairwise-ranking` 切出），代码 `a8dd220`；实验代码/结果只在本分支。
+- **动机**：前三次（w_thr 推理期硬剔除 / w_outlier 训练期压 0 / w_rank 排序）都因动了 `weight_head` 的共享表示而失败。本轮**完全不改 `weight_head`、不改训练损失**，只在求解器的 IRLS 闭式抛光里换鲁棒核：
+  - `plan2_v3_mh_irls.py` 新增 `_robust_kernel(u, kernel, c)`：`cauchy`（基线，`1/(1+u^2)^2`，c=1 与原式等价）/ `huber`（u≤c 取 1，否则 c/u）/ `tukey`（u<c 时 `(1-(u/c)^2)^2`，≥c 直接 0 硬拒绝）。
+  - 两个求解器（`DifferentiableMultiHypIRLSSolver`、`LearnedPlanQuerySolver`）的 2 步 IRLS 抛光改为循环 `robust_iters` 次（默认 2，与基线一致），每步 `w = w_sem * kernel(r/sigma)`，`sigma` 第 1 步用 `sigma1`(0.028)、后续用 `sigma2`(0.018)。
+  - 核参数不进 state_dict，走环境变量 `CP_RL_{KERNEL,ITERS,S1,S2,C}`（`_rl_num/_rl_str`，不存在时回退构造参数）；`FrustumDenseFusionPlaneNetV3MH` / `InstancePlaneHeadV3MH` / 训练脚本加 `--robust-kernel --robust-iters --robust-sigma1 --robust-sigma2 --robust-c`；ckpt 元数据记录这些值。
+  - **等价性验证**（`/tmp/test_p4.py`）：默认 cauchy 构造 + 环境变量切 cauchy 与基线 `n_cam` **逐位相等**；huber/tukey 生效（同权重下 max|Δn| 0.065/0.032）。
+- **训练**：`--use-cross-attn --use-point-sa --ctx-layers 2 --robust-kernel huber --robust-c 1.5 --tag p0p1_hub --init-from ...p0p1_best.pt`，35 轮，best_ep=12（val n=4.77, sc=5.668），之后 val n 一路升到 6.8（过拟合迹象）；权重 `checkpoints_v3_mh_irls/M1_v3_mh_irls_ctx_p0p1_hub_best.pt`，日志 `p0p1_hub_train.log`。
+- **测试集（101 帧，n_reg=2284，`scripts/eval_rk_compare.py` → `results_v3_mh_irls/eval_p0p1_rk_compare.json`）**：
+
+  | 模型 | 法向均值 | P50 | P95 | <3° | z MAE | bp50 | valid_auroc | pt_w_auroc | body_w | nonbody_w |
+  |---|---|---|---|---|---|---|---|---|---|---|
+  | P0P1 基线 | **4.90°** | 2.71° | **12.92°** | 55.4% | **15.94** | **15.4** | **0.8021** | 0.6918 | 0.849 | 0.641 |
+  | P0P1_hub（重训） | 5.58° | 3.46° | 14.28° | 43.2% | 17.68 | 17.3 | 0.6755 | 0.7432 | 0.805 | 0.487 |
+
+- **不重训的环境变量扫描**（在 P0P1 权重上直接套核，`/tmp/scan_rk_env.py` → `results_v3_mh_irls/rk_env_scan.json`）：
+
+  | 核 | 法向 | P95 | z | bp50 | valid_auroc | 备注 |
+  |---|---|---|---|---|---|---|
+  | huber c=1.0 | 5.95° | 15.07° | 17.38 | 16.4 | 0.8025 | c 越小越好但仍远差于基线 |
+  | huber c=1.5 | 6.28° | 16.31° | 18.33 | 17.0 | 0.8025 | |
+  | huber c=2.0 / 3.0 | 6.56° / 6.98° | 17.04° / 17.74° | 19.2 / 20.6 | 17.6 / 18.5 | 0.8025 | 单调更差 |
+  | **tukey c=1.0 / 1.5** | **4.84~4.85°** | 13.10° | 16.36 / 15.80 | 15.9 / 15.2 | 0.8021 | 与 c=1.5 已收敛（1/2/3 步相同），<3° 56.4% |
+  | tukey c=2.0 | 4.90° | 12.99° | 15.55 | 14.9 | 0.8023 | z/bp50 最优但法向回到基线 |
+  | tukey c=3.0 | 5.08° | 13.03° | 15.50 | 15.0 | 0.8025 | |
+  | huber/tukey iters=3 | 与 iters=2 相同 | — | — | — | — | IRLS 2 步已收敛，步数不是因素 |
+
+- **bad/good 组诊断**（`/tmp/tuk_diag.py`，bad = 该帧 bg 权重均值 > body 权重均值）：
+  - 基线：bad 23.7%，bad 均值 8.15°/P95 39.33°，good 3.89°/9.85°；
+  - tukey c1.5：bad 23.7%（**占比没降**），bad 8.11°/39.22°、good 3.82°/9.82°——只是整体轻微挪动（均值 −0.06°），**bad 组占比和长尾 P95 基本没动**；tukey c2.0：bad P95 反而 40.56°。
+- **结论：不采用 huber；tukey 至多算噪声级小收益，不值得单独出分支推广**。
+  1. huber（理论上“离群线性”最温和）**无论 c 怎么调、重训与否都全面变差**，重训（5.58°）甚至不如直接套核（6.28°）——说明把 outliers 的权重从 ~u^-4 放宽到 ~u^-1 会让它们在 WLS 里重新获得影响力，且这个影响**不是**靠训练能补回来的。
+  2. tukey 硬拒绝在 c=1.5 时法向 −0.06°、P95 反而 +0.18°、z −0.14mm、bp50 −0.2，**都在噪声量级**；且 bad 组占比 23.7% 纹丝不动 → 它只是把“已经不到 c·σ 的点”截掉，并没有改变 bad 组的样本构成（那批是**权重头给的权重不对**，不是残差大的点）。
+  3. **共同结论（四次离群点尝试：w_thr / w_outlier / w_rank / 鲁棒核）**：
+     - 问题**不在求解器那一步的权函数**，而在 `weight_head` 对“车身/夹臂/背景穿透点”的语义判别本身（离群点 66.8% 权重 ≥0.5，bad 组 94.7%）；求解器侧的 Cauchy 核已把 fit 之外的几何离群压得足够狠（指数 4 次方）；
+     - 权重头**无监督地**不认为那些点是离群——它看到的是“颜色像棉包/位置不突兀”的点。要动，需要的是**输入侧/特征侧的可分性**（更多负样本、更明确的离群标签、或用第二模态判别“这是车身”），而不是事后压权重。
+- **代码保留**：核开关默认 `cauchy`（=基线行为，逐位不变），不影响任何现有训练/推理/ONNX 导出；`CP_RL_*` 环境变量只在需要复现扫描时设。
+
+---
+
 ## 2026-12-29 · P3 pairwise ranking 离群点权重（分支 `p3-outlier-pairwise-ranking`，失败）
 
 - **分支隔离**：新建分支 `p3-outlier-pairwise-ranking`（从 `p0p1-combo` fed27e7 切出），本实验所有代码改动/结果只在这个分支上。
