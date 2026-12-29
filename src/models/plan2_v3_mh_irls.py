@@ -29,6 +29,54 @@ from src.models.plan2_v3_irls import (
 )
 
 
+def _rl_num(prefix: str, default: float = 0.0) -> float:
+    """P4: 求解器鲁棒核参数从环境变量读默认值（训练/评测脚本按 ckpt 设置。
+
+    环境变量 CP_RL_{KERNEL,ITERS,S1,S2} 存在时取该值，否则回退到模型构造参数。
+    之所以用环境变量：ONNX 导出/推理走同一个 forward，不需要把核参数进 state_dict。
+    """
+    import os
+
+    key = f"CP_RL_{prefix}"
+    v = os.environ.get(key)
+    if v is None or v == "":
+        return float(default)
+    try:
+        return float(v)
+    except ValueError:
+        return float(default)
+
+
+def _rl_str(prefix: str, default: str) -> str:
+    """同 _rl_num，用于字符串参数。"""
+    import os
+
+    v = os.environ.get(f"CP_RL_{prefix}")
+    return default if v is None or v == "" else str(v).lower()
+
+
+def _robust_kernel(u: torch.Tensor, kernel: str, c: float) -> torch.Tensor:
+    """P4: IRLS 鲁棒核权函数（u = |r| / sigma，sigma = 尺度参数）。
+
+    返回相对权重 g(u) ∈ [0, 1]（真实权重 = w_sem * g）：
+      - "cauchy"（基线）：g = 1 / (1 + (u/c)^2)^2（等价于原来的 1/(1+u^2)^2，c=1）
+      - "huber"：g = 1 if u <= c else c / u（对解离线性增长，对超阈值点给温和的 1/u 衰减）
+      - "tukey"：g = (1 - (u/c)^2)^2 if u < c else 0（硬拒绝：对超阈值点完全置 0）
+    三者对 u ≫ c 的行为：cauchy ~ u^-4、huber ~ u^-1、tukey = 0。
+    """
+    k = (kernel or "cauchy").lower()
+    c = max(float(c), 1e-6)
+    if k == "cauchy":
+        v = u / c
+        return 1.0 / ((1.0 + v * v) * (1.0 + v * v))
+    if k == "huber":
+        return torch.where(u <= c, torch.ones_like(u), c / u.clamp(min=1e-6))
+    if k == "tukey":
+        v = (u / c).clamp(0.0, 1.0)
+        return (1.0 - v * v) * (1.0 - v * v)
+    raise ValueError(f"unknown robust kernel: {kernel!r}")
+
+
 def _solve_2x2_wls_batched(
     xl: torch.Tensor,         # (B, K, N)
     yl: torch.Tensor,         # (B, K, N)
@@ -125,6 +173,11 @@ class DifferentiableMultiHypIRLSSolver(nn.Module):
         sigma2: float = 0.018,
         consensus_temp: float = 28.0,
         w_thr: float = 0.0,
+        robust_kernel: str = "cauchy",
+        robust_iters: int = 2,
+        robust_sigma1: Optional[float] = None,
+        robust_sigma2: Optional[float] = None,
+        robust_c: float = 1.0,
     ):
         super().__init__()
         self.ridge_lambda = float(ridge_lambda)
@@ -134,6 +187,15 @@ class DifferentiableMultiHypIRLSSolver(nn.Module):
         self.consensus_temp = float(consensus_temp)
         # 推理期硬剔除：w_sem < w_thr 的点权重置 0（0.0 = 关闭，训练时保持 0）
         self.w_thr = float(w_thr)
+        # P4: 求解器鲁棒核（不碰 weight_head，只改 IRLS 闭式求解里的权函数）。
+        # 默认 "cauchy" + robust_iters=2 + robust_sigma1/2=None = 与基线逐位等价。
+        self.robust_kernel = str(robust_kernel).lower()
+        self.robust_iters = int(robust_iters)
+        self.robust_sigma1 = float(robust_sigma1) if robust_sigma1 is not None else None
+        self.robust_sigma2 = float(robust_sigma2) if robust_sigma2 is not None else None
+        self.robust_c = float(robust_c)
+        if self.robust_kernel not in ("cauchy", "huber", "tukey"):
+            raise ValueError(f"unknown robust_kernel: {robust_kernel!r}")
 
     def forward(
         self,
@@ -263,17 +325,28 @@ class DifferentiableMultiHypIRLSSolver(nn.Module):
             c0 = (probs_h * C).sum(dim=-1)
 
             # 2 final closed-form IRLS polish steps from consensus winner (sigma1=2.8cm -> sigma2=1.8cm)
-            inv_n0 = torch.rsqrt(a0 * a0 + b0 * b0 + 1.0)
-            r0 = torch.abs(zl - a0.unsqueeze(-1) * xl - b0.unsqueeze(-1) * yl - c0.unsqueeze(-1)) * inv_n0.unsqueeze(-1)
-            u1 = r0 / self.sigma1
-            w1 = w_sem / ((1.0 + u1 * u1) * (1.0 + u1 * u1))
-            a1, b1, c1, _, _, _, _ = _solve_2x2_wls(xl, yl, zl, w1, self.ridge_lambda)
-
-            inv_n1 = torch.rsqrt(a1 * a1 + b1 * b1 + 1.0)
-            r1 = torch.abs(zl - a1.unsqueeze(-1) * xl - b1.unsqueeze(-1) * yl - c1.unsqueeze(-1)) * inv_n1.unsqueeze(-1)
-            u2 = r1 / self.sigma2
-            w2 = w_sem / ((1.0 + u2 * u2) * (1.0 + u2 * u2))
-            a2, b2, c2, w_inlier_sum, det_xy, s_xx, s_yy = _solve_2x2_wls(xl, yl, zl, w2, self.ridge_lambda)
+            # P4: 权函数由 _robust_kernel 给出；默认 cauchy + 2 步 + 原 sigma = 与基线逐位等价
+            rk = _rl_str("KERNEL", self.robust_kernel)
+            r_iters = int(_rl_num("ITERS", self.robust_iters))
+            rk_s1 = _rl_num("S1", self.sigma1 if self.robust_sigma1 is None else self.robust_sigma1)
+            rk_s2 = _rl_num("S2", self.sigma2 if self.robust_sigma2 is None else self.robust_sigma2)
+            rk_c = _rl_num("C", self.robust_c)
+            a1, b1, c1 = a0, b0, c0
+            a2, b2, c2 = a0, b0, c0
+            w_inlier_sum = w_sem
+            det_xy = torch.ones_like(a0)
+            s_xx = torch.ones_like(a0)
+            s_yy = torch.ones_like(a0)
+            w2 = w_sem
+            for it in range(max(1, r_iters)):
+                inv_n_prev = torch.rsqrt(a1 * a1 + b1 * b1 + 1.0)
+                r_prev = torch.abs(zl - a1.unsqueeze(-1) * xl - b1.unsqueeze(-1) * yl - c1.unsqueeze(-1)) * inv_n_prev.unsqueeze(-1)
+                sig_it = rk_s1 if it == 0 else rk_s2
+                w_it = w_sem * _robust_kernel(r_prev / sig_it, rk, rk_c)
+                a2, b2, c2, w_inlier_sum, det_xy, s_xx, s_yy = _solve_2x2_wls(xl, yl, zl, w_it, self.ridge_lambda)
+                if it == 0:
+                    a1, b1, c1 = a2, b2, c2
+                w2 = w_it
 
             inv_n2 = torch.rsqrt(a2 * a2 + b2 * b2 + 1.0)
             res2 = torch.abs(zl - a2.unsqueeze(-1) * xl - b2.unsqueeze(-1) * yl - c2.unsqueeze(-1)) * inv_n2.unsqueeze(-1)
@@ -334,8 +407,12 @@ class LearnedPlanQuerySolver(nn.Module):
         sigma1: float = 0.028,
         sigma2: float = 0.018,
         consensus_temp: float = 28.0,
-        kappa_init: float = 0.0,
         w_thr: float = 0.0,
+        robust_kernel: str = "cauchy",
+        robust_iters: int = 2,
+        robust_sigma1: Optional[float] = None,
+        robust_sigma2: Optional[float] = None,
+        robust_c: float = 1.0,
     ):
         super().__init__()
         self.k_queries = int(k_queries)
@@ -346,6 +423,14 @@ class LearnedPlanQuerySolver(nn.Module):
         self.consensus_temp = float(consensus_temp)
         # 推理期硬剔除：w_sem < w_thr 的点权重置 0（0.0 = 关闭，训练时保持 0）
         self.w_thr = float(w_thr)
+        # P4: 与 DifferentiableMultiHypIRLSSolver 同名的鲁棒核参数
+        self.robust_kernel = str(robust_kernel).lower()
+        self.robust_iters = int(robust_iters)
+        self.robust_sigma1 = float(robust_sigma1) if robust_sigma1 is not None else None
+        self.robust_sigma2 = float(robust_sigma2) if robust_sigma2 is not None else None
+        self.robust_c = float(robust_c)
+        if self.robust_kernel not in ("cauchy", "huber", "tukey"):
+            raise ValueError(f"unknown robust_kernel: {robust_kernel!r}")
 
         # K 个可学习 query 方向（3 维单位向量），Fibonacci 球面均匀初始化
         import math
@@ -456,17 +541,28 @@ class LearnedPlanQuerySolver(nn.Module):
             c0 = (probs_h * C).sum(dim=-1)
 
             # 2 final closed-form IRLS polish steps (identical to manual solver)
-            inv_n0 = torch.rsqrt(a0 * a0 + b0 * b0 + 1.0)
-            r0 = torch.abs(zl - a0.unsqueeze(-1) * xl - b0.unsqueeze(-1) * yl - c0.unsqueeze(-1)) * inv_n0.unsqueeze(-1)
-            u1 = r0 / self.sigma1
-            w1 = w_sem / ((1.0 + u1 * u1) * (1.0 + u1 * u1))
-            a1, b1, c1, _, _, _, _ = _solve_2x2_wls(xl, yl, zl, w1, self.ridge_lambda)
-
-            inv_n1 = torch.rsqrt(a1 * a1 + b1 * b1 + 1.0)
-            r1 = torch.abs(zl - a1.unsqueeze(-1) * xl - b1.unsqueeze(-1) * yl - c1.unsqueeze(-1)) * inv_n1.unsqueeze(-1)
-            u2 = r1 / self.sigma2
-            w2 = w_sem / ((1.0 + u2 * u2) * (1.0 + u2 * u2))
-            a2, b2, c2, w_inlier_sum, det_xy, s_xx, s_yy = _solve_2x2_wls(xl, yl, zl, w2, self.ridge_lambda)
+            # P4: 权重头外部的鲁棒核（不碰 weight_head，权重仍只来自 w_sem；核只改 IRLS 权函数）
+            rk = _rl_str("KERNEL", self.robust_kernel)
+            r_iters = int(_rl_num("ITERS", self.robust_iters))
+            rk_s1 = _rl_num("S1", self.sigma1 if self.robust_sigma1 is None else self.robust_sigma1)
+            rk_s2 = _rl_num("S2", self.sigma2 if self.robust_sigma2 is None else self.robust_sigma2)
+            rk_c = _rl_num("C", self.robust_c)
+            a1, b1, c1 = a0, b0, c0
+            a2, b2, c2 = a0, b0, c0
+            w_inlier_sum = w_sem
+            det_xy = torch.ones_like(a0)
+            s_xx = torch.ones_like(a0)
+            s_yy = torch.ones_like(a0)
+            w2 = w_sem
+            for it in range(max(1, r_iters)):
+                inv_n_prev = torch.rsqrt(a1 * a1 + b1 * b1 + 1.0)
+                r_prev = torch.abs(zl - a1.unsqueeze(-1) * xl - b1.unsqueeze(-1) * yl - c1.unsqueeze(-1)) * inv_n_prev.unsqueeze(-1)
+                sig_it = rk_s1 if it == 0 else rk_s2
+                w_it = w_sem * _robust_kernel(r_prev / sig_it, rk, rk_c)
+                a2, b2, c2, w_inlier_sum, det_xy, s_xx, s_yy = _solve_2x2_wls(xl, yl, zl, w_it, self.ridge_lambda)
+                if it == 0:
+                    a1, b1, c1 = a2, b2, c2
+                w2 = w_it
 
             inv_n2 = torch.rsqrt(a2 * a2 + b2 * b2 + 1.0)
             res2 = torch.abs(zl - a2.unsqueeze(-1) * xl - b2.unsqueeze(-1) * yl - c2.unsqueeze(-1)) * inv_n2.unsqueeze(-1)
@@ -796,6 +892,11 @@ class InstancePlaneHeadV3MH(nn.Module):
         ctx_layers: int = 1,
         use_learned_query: bool = False,
         k_queries: int = 16,
+        robust_kernel: str = "cauchy",
+        robust_iters: int = 2,
+        robust_sigma1: Optional[float] = None,
+        robust_sigma2: Optional[float] = None,
+        robust_c: float = 1.0,
     ):
         super().__init__()
         self.use_inter_ctx = bool(use_inter_ctx)
@@ -804,6 +905,11 @@ class InstancePlaneHeadV3MH(nn.Module):
         self.ctx_layers = int(ctx_layers)
         self.use_learned_query = bool(use_learned_query)
         self.k_queries = int(k_queries)
+        self.robust_kernel = str(robust_kernel).lower()
+        self.robust_iters = int(robust_iters)
+        self.robust_sigma1 = robust_sigma1
+        self.robust_sigma2 = robust_sigma2
+        self.robust_c = float(robust_c)
 
         self.pt_enc = PointGeomEncoder(pt_ch=pt_ch, feat_dim=128)
         self.cross_attn: Optional[CrossModalCrossAttention] = (
@@ -847,9 +953,11 @@ class InstancePlaneHeadV3MH(nn.Module):
         nn.init.constant_(self.weight_head[-1].bias, 1.5)
 
         self.wls_solver = (
-            LearnedPlanQuerySolver(k_queries=self.k_queries, ridge_lambda=1e-6, sigma_c=0.025, sigma1=0.028, sigma2=0.018, consensus_temp=28.0)
+            LearnedPlanQuerySolver(k_queries=self.k_queries, ridge_lambda=1e-6, sigma_c=0.025, sigma1=0.028, sigma2=0.018, consensus_temp=28.0,
+                                   robust_kernel=robust_kernel, robust_iters=robust_iters, robust_sigma1=robust_sigma1, robust_sigma2=robust_sigma2, robust_c=robust_c)
             if self.use_learned_query
-            else DifferentiableMultiHypIRLSSolver()
+            else DifferentiableMultiHypIRLSSolver(
+                robust_kernel=robust_kernel, robust_iters=robust_iters, robust_sigma1=robust_sigma1, robust_sigma2=robust_sigma2, robust_c=robust_c)
         )
         self.ctx_block: Optional[InterInstanceContextBlockV3] = (
             InterInstanceContextBlockV3(dim=256, num_heads=4)
@@ -1023,6 +1131,11 @@ class FrustumDenseFusionPlaneNetV3MH(nn.Module):
         ctx_layers: int = 1,
         use_learned_query: bool = False,
         k_queries: int = 16,
+        robust_kernel: str = "cauchy",
+        robust_iters: int = 2,
+        robust_sigma1: Optional[float] = None,
+        robust_sigma2: Optional[float] = None,
+        robust_c: float = 1.0,
     ):
         super().__init__()
         self.use_inter_ctx = bool(use_inter_ctx)
@@ -1031,6 +1144,11 @@ class FrustumDenseFusionPlaneNetV3MH(nn.Module):
         self.ctx_layers = int(ctx_layers)
         self.use_learned_query = bool(use_learned_query)
         self.k_queries = int(k_queries)
+        self.robust_kernel = str(robust_kernel).lower()
+        self.robust_iters = int(robust_iters)
+        self.robust_sigma1 = robust_sigma1
+        self.robust_sigma2 = robust_sigma2
+        self.robust_c = float(robust_c)
         self.img_backbone = ImageBackboneLite(out_ch=img_ch, pretrained=pretrained)
         self.inst_head = InstancePlaneHeadV3MH(
             img_ch=img_ch,
@@ -1042,6 +1160,11 @@ class FrustumDenseFusionPlaneNetV3MH(nn.Module):
             ctx_layers=ctx_layers,
             use_learned_query=use_learned_query,
             k_queries=k_queries,
+            robust_kernel=robust_kernel,
+            robust_iters=robust_iters,
+            robust_sigma1=robust_sigma1,
+            robust_sigma2=robust_sigma2,
+            robust_c=robust_c,
         )
 
     def forward(self, batch: Dict[str, Any], return_aux: bool = True, gt_plane: Optional[Dict[str, torch.Tensor]] = None) -> Dict[str, torch.Tensor]:

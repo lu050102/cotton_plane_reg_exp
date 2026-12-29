@@ -86,6 +86,12 @@ def main() -> None:
     parser.add_argument("--ctx-layers", type=int, default=1, help="P1: number of inter-instance decoder layers (1 = legacy single block)")
     parser.add_argument("--use-learned-query", action="store_true", help="P2: K learned plan queries replace 33 manual hypotheses")
     parser.add_argument("--k-queries", type=int, default=16, help="P2: number of learned plan queries")
+    parser.add_argument("--robust-kernel", type=str, default="cauchy", choices=["cauchy", "huber", "tukey"],
+                        help="P4: IRLS 鲁棒核（cauchy=基线, huber, tukey）；只改求解器权函数，不碰 weight_head/训练损失")
+    parser.add_argument("--robust-iters", type=int, default=2, help="P4: IRLS 抛光步数（默认 2，与基线一致）")
+    parser.add_argument("--robust-sigma1", type=float, default=None, help="P4: 第一步 IRLS 尺度（默认 None=沿用 0.028）")
+    parser.add_argument("--robust-sigma2", type=float, default=None, help="P4: 后续步 IRLS 尺度（默认 None=沿用 0.018）")
+    parser.add_argument("--robust-c", type=float, default=1.0, help="P4: 核的阈值倍数（huber/tukey 的 c；cauchy 下等价 1）")
     parser.add_argument("--tag", type=str, default="", help="Optional tag appended to model/ckpt name, e.g. p0")
     parser.add_argument("--init-from", type=str, default="", help="Optional warmstart ckpt overriding the default v3 init path")
     args = parser.parse_args()
@@ -152,7 +158,7 @@ def main() -> None:
     init_ckpt = args.init_from if args.init_from else os.path.join(PROJECT_ROOT, "checkpoints_v3_irls/M1_v3_irls_ctx_best.pt")
     use_warmstart = (not args.from_scratch) and os.path.isfile(init_ckpt)
     if use_warmstart:
-        model = FrustumDenseFusionPlaneNetV3MH(img_ch=32, pt_ch=12, pretrained=False, include_aux=True, use_inter_ctx=True, use_cross_attn=args.use_cross_attn, use_point_sa=args.use_point_sa, ctx_layers=args.ctx_layers, use_learned_query=args.use_learned_query, k_queries=args.k_queries).to(device)
+        model = FrustumDenseFusionPlaneNetV3MH(img_ch=32, pt_ch=12, pretrained=False, include_aux=True, use_inter_ctx=True, use_cross_attn=args.use_cross_attn, use_point_sa=args.use_point_sa, ctx_layers=args.ctx_layers, use_learned_query=args.use_learned_query, k_queries=args.k_queries, robust_kernel=args.robust_kernel, robust_iters=args.robust_iters, robust_sigma1=args.robust_sigma1, robust_sigma2=args.robust_sigma2, robust_c=args.robust_c).to(device)
         miss, unexp = load_v3mh_warmstart(model, init_ckpt)
         new_prefixes = ("point_sa", "ctx_blocks", "cross_attn", "wls_solver")
         assert len(unexp) == 0 and all(any(p in k for p in new_prefixes) for k in miss), f"unexpected missing={miss} unexpected={unexp}"
@@ -163,7 +169,7 @@ def main() -> None:
         init_src = os.path.abspath(init_ckpt)
     else:
         print("[INFO] 从 ImageNet ResNet18 预训练骨干起步训练 M1_v3_mh_irls_ctx。", flush=True)
-        model = FrustumDenseFusionPlaneNetV3MH(img_ch=32, pt_ch=12, pretrained=True, include_aux=True, use_inter_ctx=True, use_cross_attn=args.use_cross_attn, use_point_sa=args.use_point_sa, ctx_layers=args.ctx_layers, use_learned_query=args.use_learned_query, k_queries=args.k_queries).to(device)
+        model = FrustumDenseFusionPlaneNetV3MH(img_ch=32, pt_ch=12, pretrained=True, include_aux=True, use_inter_ctx=True, use_cross_attn=args.use_cross_attn, use_point_sa=args.use_point_sa, ctx_layers=args.ctx_layers, use_learned_query=args.use_learned_query, k_queries=args.k_queries, robust_kernel=args.robust_kernel, robust_iters=args.robust_iters, robust_sigma1=args.robust_sigma1, robust_sigma2=args.robust_sigma2, robust_c=args.robust_c).to(device)
         lr_bb = args.lr_bb if args.lr_bb is not None else 1.5e-4
         lr_head = args.lr_head if args.lr_head is not None else 8e-4
         init_src = "torchvision_resnet18_imagenet"
@@ -245,6 +251,11 @@ def main() -> None:
                     "ctx_layers": int(args.ctx_layers),
                     "use_learned_query": bool(args.use_learned_query),
                     "k_queries": int(args.k_queries),
+                    "robust_kernel": str(args.robust_kernel),
+                    "robust_iters": int(args.robust_iters),
+                    "robust_sigma1": args.robust_sigma1,
+                    "robust_sigma2": args.robust_sigma2,
+                    "robust_c": float(args.robust_c),
                     "init_source": init_src,
                     "epoch": ep,
                     "total_opt_steps": total_opt_steps,
@@ -284,6 +295,11 @@ def main() -> None:
         "ctx_layers": int(args.ctx_layers),
         "use_learned_query": bool(args.use_learned_query),
         "k_queries": int(args.k_queries),
+        "robust_kernel": str(args.robust_kernel),
+        "robust_iters": int(args.robust_iters),
+        "robust_sigma1": args.robust_sigma1,
+        "robust_sigma2": args.robust_sigma2,
+        "robust_c": float(args.robust_c),
         "init_source": init_src,
         "git_hash": git_hash,
         "epochs": args.epochs,
