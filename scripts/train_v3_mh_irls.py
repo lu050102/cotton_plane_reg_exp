@@ -49,13 +49,16 @@ def main() -> None:
     parser.add_argument("--neg-valid-weight", type=float, default=12.0)
     parser.add_argument("--from-scratch", action="store_true", help="Ignore existing checkpoints_v3_irls and train from ImageNet ResNet18")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--use-cross-attn", action="store_true", help="P0: enable point-query -> RoI 8x8 cross-modal attention")
+    parser.add_argument("--tag", type=str, default="", help="Optional tag appended to model/ckpt name, e.g. p0")
+    parser.add_argument("--init-from", type=str, default="", help="Optional warmstart ckpt overriding the default v3 init path")
     args = parser.parse_args()
 
     set_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}" + (f" ({torch.cuda.get_device_name(0)})" if device.type == "cuda" else " (CPU - training will be slow!)"), flush=True)
 
-    model_name = "M1_v3_mh_irls_ctx"
+    model_name = "M1_v3_mh_irls_ctx" + (f"_{args.tag}" if args.tag else "")
     out_dir = os.path.join(PROJECT_ROOT, "checkpoints_v3_mh_irls")
     os.makedirs(out_dir, exist_ok=True)
     best_ckpt = os.path.join(out_dir, f"{model_name}_best.pt")
@@ -110,18 +113,20 @@ def main() -> None:
         pin_memory=(device.type == "cuda"),
     )
 
-    init_ckpt = os.path.join(PROJECT_ROOT, "checkpoints_v3_irls/M1_v3_irls_ctx_best.pt")
+    init_ckpt = args.init_from if args.init_from else os.path.join(PROJECT_ROOT, "checkpoints_v3_irls/M1_v3_irls_ctx_best.pt")
     use_warmstart = (not args.from_scratch) and os.path.isfile(init_ckpt)
     if use_warmstart:
-        model = FrustumDenseFusionPlaneNetV3MH(img_ch=32, pt_ch=12, pretrained=False, include_aux=True, use_inter_ctx=True).to(device)
+        model = FrustumDenseFusionPlaneNetV3MH(img_ch=32, pt_ch=12, pretrained=False, include_aux=True, use_inter_ctx=True, use_cross_attn=args.use_cross_attn).to(device)
         miss, unexp = load_v3mh_warmstart(model, init_ckpt)
-        assert len(miss) == 0 and len(unexp) == 0
+        assert len(unexp) == 0 and all("cross_attn" in k for k in miss), f"unexpected missing={miss} unexpected={unexp}"
+        if miss:
+            print(f"[INFO] cross-attr warmstart: {len(miss)} new P0 params randomly initialized (proj zero-init).", flush=True)
         lr_bb = args.lr_bb if args.lr_bb is not None else 3e-5
         lr_head = args.lr_head if args.lr_head is not None else 1.5e-4
         init_src = os.path.abspath(init_ckpt)
     else:
         print("[INFO] 从 ImageNet ResNet18 预训练骨干起步训练 M1_v3_mh_irls_ctx。", flush=True)
-        model = FrustumDenseFusionPlaneNetV3MH(img_ch=32, pt_ch=12, pretrained=True, include_aux=True, use_inter_ctx=True).to(device)
+        model = FrustumDenseFusionPlaneNetV3MH(img_ch=32, pt_ch=12, pretrained=True, include_aux=True, use_inter_ctx=True, use_cross_attn=args.use_cross_attn).to(device)
         lr_bb = args.lr_bb if args.lr_bb is not None else 1.5e-4
         lr_head = args.lr_head if args.lr_head is not None else 8e-4
         init_src = "torchvision_resnet18_imagenet"
@@ -189,6 +194,7 @@ def main() -> None:
                 {
                     "model": model_name,
                     "use_inter_ctx": True,
+                    "use_cross_attn": bool(args.use_cross_attn),
                     "init_source": init_src,
                     "epoch": ep,
                     "total_opt_steps": total_opt_steps,
@@ -223,6 +229,7 @@ def main() -> None:
     ckpt_sha = file_sha256(best_ckpt)
     summary = {
         "model": model_name,
+        "use_cross_attn": bool(args.use_cross_attn),
         "init_source": init_src,
         "git_hash": git_hash,
         "epochs": args.epochs,

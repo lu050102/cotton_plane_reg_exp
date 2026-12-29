@@ -298,6 +298,87 @@ class DifferentiableMultiHypIRLSSolver(nn.Module):
         }
 
 
+class CrossModalCrossAttention(nn.Module):
+    """P0 跨模态交叉注意力：点云 token 作 Q，局部相机 RoI 网格作 K/V。
+
+    - Q: 点云几何特征 f_geo (B, 128, N) 过 1x1 Conv 投射；
+    - K/V: RoI 网格 roi_feat (B, 32, gh, gw) 展平成 gh*gw 个 token，
+      每个 token 加上 (u, v) 的固定 sin/cos 位置编码（非可学习）；
+    - 掩码：roi_mask 无效格子加 -1e4；roi_mask 全零时安全返回零向量，不产生 NaN；
+    - 输出 (B, 128, N) 残差加回 f_geo。proj 输出层零初始化，训练起步等价于旧模型。
+    """
+
+    def __init__(self, q_dim: int = 128, kv_dim: int = 32, num_heads: int = 4, pe_dim: int = 4):
+        super().__init__()
+        assert q_dim % num_heads == 0
+        assert pe_dim % 2 == 0
+        self.q_dim = q_dim
+        self.kv_dim = kv_dim
+        self.num_heads = num_heads
+        self.head_dim = q_dim // num_heads
+        self.scale = self.head_dim ** -0.5
+        self.pe_dim = pe_dim
+        self.kv_in = kv_dim + 2 * pe_dim
+
+        self.q_proj = nn.Conv1d(q_dim, q_dim, 1, bias=False)
+        self.k_proj = nn.Conv1d(self.kv_in, q_dim, 1, bias=False)
+        self.v_proj = nn.Conv1d(self.kv_in, q_dim, 1, bias=False)
+        self.proj = nn.Sequential(
+            nn.Conv1d(q_dim, q_dim, 1, bias=False),
+            nn.BatchNorm1d(q_dim),
+        )
+        nn.init.zeros_(self.proj[0].weight)
+
+    @staticmethod
+    def _sincos_pe(n: int, dim: int, device, dtype) -> torch.Tensor:
+        """1D sin/cos 位置编码，输出 (dim, n)；位置从 0.5 起避免零点退化。"""
+        assert dim % 2 == 0
+        pos = torch.arange(n, device=device, dtype=dtype) + 0.5
+        half = dim // 2
+        freqs = torch.arange(1, half + 1, device=device, dtype=dtype)
+        ang = pos[:, None] * freqs[None, :] * (3.141592653589793 / n)
+        return torch.cat([torch.sin(ang), torch.cos(ang)], dim=-1).t()  # (dim, n)
+
+    def forward(
+        self,
+        f_geo: torch.Tensor,      # (B, 128, N)
+        roi_feat: torch.Tensor,   # (B, 32, gh, gw)
+        roi_mask: torch.Tensor,   # (B, 1, gh, gw)
+    ) -> torch.Tensor:
+        B, D, N = f_geo.shape
+        _, C, H, W = roi_feat.shape
+        T = H * W
+        dtype = roi_feat.dtype
+        device = roi_feat.device
+
+        pe_h = self._sincos_pe(H, self.pe_dim, device, dtype)  # (pe_dim, H)
+        pe_w = self._sincos_pe(W, self.pe_dim, device, dtype)  # (pe_dim, W)
+        pe_h = pe_h.reshape(self.pe_dim, H, 1).expand(self.pe_dim, H, W)
+        pe_w = pe_w.reshape(self.pe_dim, 1, W).expand(self.pe_dim, H, W)
+        pe = torch.cat([pe_h, pe_w], dim=0).reshape(2 * self.pe_dim, H * W)  # (2*pe_dim, T)
+
+        kv = torch.cat(
+            [
+                roi_feat.reshape(B, C, T).to(pe.dtype),
+                pe.unsqueeze(0).expand(B, -1, -1),
+            ],
+            dim=1,
+        )  # (B, C + 2*pe_dim, T)
+
+        q = self.q_proj(f_geo).view(B, self.num_heads, self.head_dim, N).permute(0, 1, 3, 2)  # (B,H,N,Dh)
+        k = self.k_proj(kv).view(B, self.num_heads, self.head_dim, T).permute(0, 1, 3, 2)     # (B,H,T,Dh)
+        v = self.v_proj(kv).view(B, self.num_heads, self.head_dim, T).permute(0, 1, 3, 2)     # (B,H,T,Dh)
+
+        logits = torch.matmul(q, k.transpose(-2, -1)) * self.scale  # (B,H,N,T)
+        mask_t = roi_mask.reshape(B, T).to(logits.dtype)
+        has_roi = (mask_t.sum(dim=-1, keepdim=True) > 0.5).to(logits.dtype).unsqueeze(1).unsqueeze(2)
+        logits = logits + (1.0 - mask_t).unsqueeze(1).unsqueeze(2) * (-1e4)
+        attn = F.softmax(logits, dim=-1)
+        out = torch.matmul(attn, v).transpose(1, 2).reshape(B, N, D).transpose(1, 2)  # (B,H,N,Dh)->(B,D,N)
+        out = self.proj(out) * has_roi.reshape(B, 1, 1)
+        return out
+
+
 class InstancePlaneHeadV3MH(nn.Module):
     """DenseFusion + Multi-Hypothesis Consensus IRLS + Residual-Aware Gate & Inter-Instance Context."""
 
@@ -307,11 +388,16 @@ class InstancePlaneHeadV3MH(nn.Module):
         pt_ch: int = 12,
         include_aux: bool = True,
         use_inter_ctx: bool = True,
+        use_cross_attn: bool = False,
     ):
         super().__init__()
         self.use_inter_ctx = bool(use_inter_ctx)
+        self.use_cross_attn = bool(use_cross_attn)
 
         self.pt_enc = PointGeomEncoder(pt_ch=pt_ch, feat_dim=128)
+        self.cross_attn: Optional[CrossModalCrossAttention] = (
+            CrossModalCrossAttention(q_dim=128, kv_dim=img_ch, num_heads=4, pe_dim=4) if self.use_cross_attn else None
+        )
         self.dense_fusion = nn.Sequential(
             nn.Conv1d(img_ch + 128, 256, 1, bias=False),
             nn.BatchNorm1d(256),
@@ -376,6 +462,13 @@ class InstancePlaneHeadV3MH(nn.Module):
         ).squeeze(-1) * pt_valid.unsqueeze(1)
 
         f_geo = self.pt_enc(pt_feat, pt_valid)
+        if self.cross_attn is not None:
+            # P0: 点云 query 看 RoI 8x8 相机 token，残差加回几何特征（dense_fusion 输入宽度不变）
+            # roi_grid 是 4D (B,8,8,2)，需与 4D 输入做 grid_sample -> (B,32,8,8)
+            roi_feat_q = F.grid_sample(
+                feat_per_inst_img, roi_grid.squeeze(1), mode="bilinear", padding_mode="zeros", align_corners=False
+            )
+            f_geo = f_geo + self.cross_attn(f_geo, roi_feat_q, roi_mask)
         f_fused = self.dense_fusion(torch.cat([f_img_pts, f_geo], dim=1))
         g_attn = self.attn_pool(f_fused, pt_valid)
         g_max = masked_max_pool(f_fused, pt_valid)
@@ -383,6 +476,8 @@ class InstancePlaneHeadV3MH(nn.Module):
         roi_feat = F.grid_sample(
             feat_per_inst_img, roi_grid, mode="bilinear", padding_mode="zeros", align_corners=False
         )
+        if roi_feat.dim() == 5:
+            roi_feat = roi_feat.squeeze(2)
         g_roi = (roi_feat * roi_mask).sum(dim=(2, 3)) / roi_mask.sum(dim=(2, 3)).clamp(min=1e-4)
         g_roi = self.roi_drop(g_roi)
 
@@ -475,15 +570,18 @@ class FrustumDenseFusionPlaneNetV3MH(nn.Module):
         pretrained: bool = True,
         include_aux: bool = True,
         use_inter_ctx: bool = True,
+        use_cross_attn: bool = False,
     ):
         super().__init__()
         self.use_inter_ctx = bool(use_inter_ctx)
+        self.use_cross_attn = bool(use_cross_attn)
         self.img_backbone = ImageBackboneLite(out_ch=img_ch, pretrained=pretrained)
         self.inst_head = InstancePlaneHeadV3MH(
             img_ch=img_ch,
             pt_ch=pt_ch,
             include_aux=include_aux,
             use_inter_ctx=use_inter_ctx,
+            use_cross_attn=use_cross_attn,
         )
 
     def forward(self, batch: Dict[str, Any], return_aux: bool = True) -> Dict[str, torch.Tensor]:
