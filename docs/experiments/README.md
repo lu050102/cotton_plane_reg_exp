@@ -12,6 +12,7 @@
 | `p0-cross-attention` | P0：跨模态交叉注意力（点云 Q → RoI 8×8 网格 K/V） |
 | `p1-decoder-fusion` | P1：点云 token 全局自注意力 + 2 层实例 decoder（WLS 摘要当 K/V 条件） |
 | `p2-learned-plan-query` | P2：可学习 plan query（K=16 个 query 代替 33 个手工假设 + Hungarian 匹配） |
+| `p0p1-combo` | P0+P1 同时开（`--use-cross-attn --use-point-sa --ctx-layers 2`） |
 
 ## 测试集结果（101 帧，n_reg=2284）
 
@@ -21,7 +22,17 @@
 | P0 | 4.87° | 2.73° | 13.84° | 54.7% | 16.17mm | 0.9985 | 0.7196 | 0.6956 | 0.8395 | 0.6024 |
 | P1 | 4.90° | 2.76° | 13.92° | 54.7% | 15.90mm | 0.9985 | 0.7703 | 0.6709 | 0.8631 | 0.6552 |
 | P2 | 7.45° | 3.71° | 28.04° | 42.2% | 18.40mm | 0.9989 | 0.7211 | 0.7180 | 0.7914 | 0.5315 |
+| P0P1 | 4.90° | 2.71° | 12.92° | 55.4% | 15.90mm | 0.9991 | 0.8021 | 0.6918 | 0.8490 | 0.6414 |
 
+## P0+P1（`p0p1-combo`）
+
+- 做法：P0 与 P1 两个开关同时开（`--use-cross-attn --use-point-sa --ctx-layers 2`），模型内两者串联：`f_geo` 先过 cross_attn（点←RoI 8×8），再拿结果过 point_sa（点↔点），再接 2 层 decoder。无新代码，只多一个对比脚本。
+- 训练：warmstart 自 `M1_v3_mh_irls_ctx_best.pt`，35 轮，~25.7s/轮，best_ep=4（sc 5.798）；EP10–35 在 6.0–8.0 间波动，没再刷新最好。89 个新增参数随机初始化（输出投影零初始化）。
+- 权重：`checkpoints_v3_mh_irls/M1_v3_mh_irls_ctx_p0p1_best.pt`；日志 `p0p1_train.log`；history `M1_v3_mh_irls_ctx_p0p1_history.json`。
+- 评测：`scripts/eval_p0p1_compare.py`（五方 base/P0/P1/P2/P0P1）→ `results_v3_mh_irls/eval_p0p1_compare.json`。
+- 结论：**多项第一**——P95 12.92°（五方最低，比 P0 13.84 又降 0.92°）、valid_auroc 0.8021（五方最高，比 P1 0.7703 +0.032）、valid_f1 0.9991（最高）、<3° 55.4%（最高）、z 15.90mm（与 P1 并列最好）。法向均值 4.90° 与 P0/P1 持平（没叠加成 4.4°）。pt_w_auroc 0.6918 介于 P0 0.6956 和 P1 0.6709 之间（不如 P0）。
+- 解读：P1 的“有效/无效判别 + 实例 decoder”与 P0 的“跨模态逐点权重”在 valid_auroc 上正向叠加（0.7703→0.8021），长尾 P95 也更低（两种机制互补，兜住了不同难例）；但法向均值没继续降，说明 −0.5° 那部分收益两者重叠（都来自同一批“点看图像”信息）。
+  
 ## P0（`p0-cross-attention`，提交 f5a6881）
 
 - 模块：`CrossModalCrossAttention`（`src/models/plan2_v3_mh_irls.py`）；开关 `--use-cross-attn --tag p0`。
@@ -50,7 +61,7 @@
 - 单测：`tests/test_p2_learned_query.py`（solver 前向/梯度、gt_cost、ONNX 单文件 opset-17 导出 + ORT parity 5.96e-08）。
 - 结论：**明显变差**。法向 7.45°（P95 28.04°，<3° 仅 42.2%）、z 18.4mm；但 pt_w_auroc **0.7180 四方最高**、valid_f1 0.9989 最高。valid_auroc 0.7211 与 P0 相当（低于基线 0.7623/P1 0.7703），body_w/nonbody_w 降到 0.7914/0.5315（四方最差）。原因猜测：kappa 全 0 起步时 16 个 query 完全等价（权重场全是 w_sem），可学习先验丢失了手工 33 假设的方向覆盖（尤其异常/翘包方向）；Query matching 只监督 `query_probs` 选对 query，没有把 query 的方向往"真值法向"直接拉（只有 WLS 残差间接管）。K=16 也比 33 少一半。
 
-## P0/P1/P2 四方对比表（同口径，101 帧，n_reg=2284）
+## P0/P1/P2/P0P1 五方对比表（同口径，101 帧，n_reg=2284）
 
 | 模型 | 法向均值 | P50 | P95 | <3° | z MAE | valid_f1 | valid_auroc | pt_w_auroc | body_w | nonbody_w |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -58,6 +69,7 @@
 | P0 | 4.87° | 2.73° | 13.84° | 54.7% | 16.17mm | 0.9985 | 0.7196 | 0.6956 | 0.8395 | 0.6024 |
 | P1 | 4.90° | 2.76° | 13.92° | 54.7% | 15.90mm | 0.9985 | 0.7703 | 0.6709 | 0.8631 | 0.6552 |
 | P2 | 7.45° | 3.71° | 28.04° | 42.2% | 18.40mm | 0.9989 | 0.7211 | 0.7180 | 0.7914 | 0.5315 |
+| P0P1 | 4.90° | 2.71° | 12.92° | 55.4% | 15.90mm | 0.9991 | 0.8021 | 0.6918 | 0.8490 | 0.6414 |
 
 ## 复现命令（全部要套 `systemd-run --user --wait --pipe -q bash -c 'cd ... && ...'`）
 
@@ -68,6 +80,9 @@ python scripts/train_v3_mh_irls.py --epochs 35 --batch-size 2 --use-cross-attn -
 # 训练（P2）
 python scripts/train_v3_mh_irls.py --epochs 35 --batch-size 2 --use-learned-query --k-queries 16 --tag p2 \
   --init-from checkpoints_v3_mh_irls/M1_v3_mh_irls_ctx_best.pt
+# 训练（P0+P1 组合）
+python scripts/train_v3_mh_irls.py --epochs 35 --batch-size 2 --use-cross-attn --use-point-sa --ctx-layers 2 \
+  --tag p0p1 --init-from checkpoints_v3_mh_irls/M1_v3_mh_irls_ctx_best.pt
 # 评测（各自分支）
-python scripts/eval_p0_compare.py    # P1: eval_p1_compare.py  P2: eval_p2_compare.py（四方同表）
+python scripts/eval_p0_compare.py    # P1: eval_p1_compare.py  P2: eval_p2_compare.py  五方: eval_p0p1_compare.py
 ```
