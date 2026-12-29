@@ -6,7 +6,7 @@
 
 ## 一、1 分钟先搞懂我们在做什么（不用懂代码）
 
-1. **实际问题**：无人夹抱车去夹棉花包时，需要知道眼前每一个棉包的**正面朝向（法向量）**和**离车多远（深度）**。
+1. **实际问题**：无人夹抱车去夹棉花包时，需要知道眼前每一个棉包的正面朝向（法向量）和离车多远（深度）。
 2. **我们有什么输入**：
    - 一张相机拍的**彩色照片（`.png`）**；
    - 激光雷达扫出来的**三维点云（`.pcd`）**——可以理解成几万个带 `(x, y, z)` 坐标的立体小点；
@@ -22,33 +22,37 @@
 
 ## 二、几个会反复遇到的名词（30 秒速查）
 
-| 词 | 意思（大白话） |
-| :--- | :--- |
-| **终端 / 命令行** | 黑框输命令的地方（Windows 用 **Anaconda Prompt** 或 **PowerShell**；Linux/Ubuntu 按 `Ctrl+Alt+T` 打开）。 |
-| **Git / `git clone`** | 从 GitHub 网站把整套代码一次性下载到本地电脑的工具。 |
-| **Conda 虚拟环境** | 给本项目单独隔出一个“软件房间”（叫 `plane_reg`），里面装的 Python 包不会跟你电脑其他软件冲突。**每次新开终端都要先 `conda activate plane_reg` 进房间**。 |
-| **GPU / CUDA** | 独立显卡（NVIDIA，如 3060/4060/4090）用来加速训练；没有 NVIDIA 显卡也能跑但会非常慢。 |
-| **Epoch（轮数）** | 把全部训练数据完整学一遍叫 1 个 epoch；一般训 35 轮，4090 上只要约 8 分钟。 |
-| **train / val / test** | **训练集（339 帧）**用来学习；**验证集（60 帧）**每轮考试挑最好的权重；**测试集（101 帧）**全程藏起来，最后才拿来考最终成绩。 |
-| **ONNX** | 把训练好的 PyTorch 模型导成通用格式，方便以后直接部署到实车域控（C++ / TensorRT）上跑。 |
+| 词                      | 意思（大白话）                                                                                                 |
+| :--------------------- | :------------------------------------------------------------------------------------------------------ |
+| **终端 / 命令行**           | 黑框输命令的地方（Windows 用 **Anaconda Prompt** 或 **PowerShell**；Linux/Ubuntu 按 `Ctrl+Alt+T` 打开）。                |
+| **Git / `git clone`**  | 从 GitHub 网站把整套代码一次性下载到本地电脑的工具。                                                                          |
+| **Conda 虚拟环境**         | 给本项目单独隔出一个“软件房间”（叫 `plane_reg`），里面装的 Python 包不会跟你电脑其他软件冲突。**每次新开终端都要先 `conda activate plane_reg` 进房间**。 |
+| **GPU / CUDA**         | 独立显卡（NVIDIA，如 3060/4060/4090）用来加速训练；没有 NVIDIA 显卡也能跑但会非常慢。                                               |
+| **Epoch（轮数）**          | 把全部训练数据完整学一遍叫 1 个 epoch；一般训 35 轮，4090 上只要约 8 分钟。                                                        |
+| **train / val / test** | **训练集（339 帧）**&#x7528;来学习；**验证集（60 帧）**&#x6BCF;轮考试挑最好的权重；**测试集（101 帧）**&#x5168;程藏起来，最后才拿来考最终成绩。         |
+| **ONNX**               | 把训练好的 PyTorch 模型导成通用格式，方便以后直接部署到实车域控（C++ / TensorRT）上跑。                                                 |
 
 ---
 
 ## 三、第 0 步：检查电脑硬件 & 装好基础软件（只需做一次）
 
 ### 1. 检查有没有 NVIDIA 显卡
+
 打开终端，输入下面这行按回车：
+
 ```bash
 nvidia-smi
 ```
+
 - **正常情况**：会弹出一张表格，右上角写着 `CUDA Version: 12.x`（或 `11.8`），左下角写着显卡型号（如 `RTX 4090` / `RTX 3090` / `RTX 4060`）。记下右上角的 **CUDA 版本号**。
 - **如果提示“不是内部或外部命令”**：说明这台电脑没有 NVIDIA 独立显卡（或没装驱动），建议连课题组 Linux GPU 服务器跑，不要在纯 CPU 笔记本上硬训。
 
 ### 2. 安装 Git 和 Miniconda（如果电脑上还没有）
+
 - **Linux 服务器**：通常已经装好 `git` 和 `conda`，在终端分别输入 `git --version` 和 `conda --version` 验证，有版本号输出就能跳过安装。
 - **Windows 电脑**：
-  1. 下载安装 **Git for Windows**：https://git-scm.com/downloads（一路默认 Next）。
-  2. 下载安装 **Miniconda**：https://docs.conda.io/en/latest/miniconda.html（装完后在开始菜单搜索并打开 **Anaconda Prompt**，后面所有命令都在 Anaconda Prompt 里输）。
+  1. 下载安装 **Git for Windows**：<https://git-scm.com/downloads（一路默认> Next）。
+  2. 下载安装 **Miniconda**：<https://docs.conda.io/en/latest/miniconda.html（装完后在开始菜单搜索并打开> **Anaconda Prompt**，后面所有命令都在 Anaconda Prompt 里输）。
 
 ---
 
@@ -71,6 +75,7 @@ conda activate plane_reg
 ```
 
 ### 安装 PyTorch（按 `nvidia-smi` 看到的 CUDA 版本选一行即可）
+
 - 如果 `nvidia-smi` 显示 **CUDA >= 12.4**（绝大多数新显卡/4090）：
   ```bash
   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
@@ -81,14 +86,17 @@ conda activate plane_reg
   ```
 
 ### 安装其余依赖（走清华国内镜像，下载很快）
+
 ```bash
 pip install -r requirements_minimal.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 ```
 
 ### 验证环境是否装对（无需数据，5 秒跑完）
+
 ```bash
 python tests/test_v3_mh_irls.py
 ```
+
 **看到最后一行打印 `ALL M1_v3_mh_irls_ctx UNIT TESTS PASSED!` 就说明环境 100% 配好了！**
 
 ---
@@ -110,6 +118,7 @@ python tests/test_v3_mh_irls.py
   > 小技巧：在 Windows 终端里，输完 `python scripts/prepare_from_vendor_zip.py --zip-path `（末尾留个空格）后，直接把压缩包文件用鼠标拖进黑框里，它会自动帮你填好完整路径，再按回车就行！
 
 **等待约 30–60 秒**，脚本会自动完成：
+
 1. 解压图片、掩码、点云、标定文件；
 2. 自动修正外包标注整体偏靠前 2.1 cm 的问题，同时保留原始标注用于对比；
 3. 自动把 500 帧按采集路段（episode）严格拆成 **339 帧训练集 / 60 帧验证集 / 101 帧测试集**；
@@ -122,9 +131,11 @@ python tests/test_v3_mh_irls.py
 ## 六、第 3 步：一键启动模型训练
 
 直接复制运行：
+
 ```bash
 python scripts/train_v3_mh_irls.py --epochs 35 --batch-size 4
 ```
+
 - **显存如果只有 8 GB（如笔记本 4060）**：把 `--batch-size 4` 改成 `--batch-size 2`，再加 `--num-workers 0`（Windows 推荐加 `--num-workers 0` 防止多进程报错）：
   ```bash
   python scripts/train_v3_mh_irls.py --epochs 35 --batch-size 2 --num-workers 0
@@ -140,10 +151,13 @@ python scripts/train_v3_mh_irls.py --epochs 35 --batch-size 4
 ## 七、第 4 步：在 101 帧测试集上跑考试（对比传统 RANSAC）
 
 训练结束后运行：
+
 ```bash
 python scripts/eval_v3_mh_irls.py
 ```
+
 约 30 秒后会在屏幕打印对比表格：
+
 - `M1_v3_mh_irls_ctx`：你刚训好的模型（综合融合输出）；
 - `M1_v3_mh_irls_ctx (IRLS-only)`：模型内部的纯几何求解支路；
 - `RANSAC-3D`：传统激光几何拟合基线。
@@ -155,12 +169,15 @@ python scripts/eval_v3_mh_irls.py
 ## 八、第 5 步：导出 ONNX 并生成可视化网页（用浏览器看图）
 
 运行最后一条命令：
+
 ```bash
 python scripts/export_and_vis_v3_mh_irls.py
 ```
+
 （Linux 如需严格 FP32 校验，前面加 `NVIDIA_TF32_OVERRIDE=0 `）
 
 约 1 分钟跑完后，你会得到两样东西：
+
 1. **可部署的单文件 ONNX 权重**：在 `checkpoints_v3_mh_irls/` 下生成 `m1_v3_mh_irls_ctx_image_encoder.onnx` 和 `m1_v3_mh_irls_ctx_instance_head.onnx`，屏幕会打印数值误差和单帧推理毫秒数。
 2. **离线可视化对比网页**：用浏览器（Chrome / Edge）直接双击打开：
    ```text
@@ -173,12 +190,12 @@ python scripts/export_and_vis_v3_mh_irls.py
 
 ## 九、常见报错急救表（遇到红字别慌，直接查这里）
 
-| 报错关键词 | 原因 | 解决办法 |
-| :--- | :--- | :--- |
-| `CUDA out of memory` | 显卡显存不够 | 把 `--batch-size 4` 改成 `--batch-size 2` 或 `--batch-size 1` |
-| `No module named 'torch'` 或 `'cv2'` | 没激活虚拟环境 | 先运行 `conda activate plane_reg`，确认命令行开头有 `(plane_reg)` |
-| `RuntimeError: DataLoader worker ...` (Windows) | Windows 多进程数据加载限制 | 命令末尾加上 `--num-workers 0` |
-| `FileNotFoundError: 找不到压缩包` | 路径写错或没加引号 | 路径里有 `&`、中文或空格时**必须用英文双引号 `""` 括起来** |
-| `torch.cuda.is_available() == False` | 装成了 CPU 版 PyTorch | 卸载重装带 `--index-url https://download.pytorch.org/whl/cu124` 的 PyTorch |
-| 第一次训练时下载 `resnet18` 卡住 | 正在从 PyTorch 官网拉 45MB 预训练骨干 | 等 1 分钟，或找师兄把 `~/.cache/torch/hub/checkpoints/resnet18-f37072fd.pth` 拷过去放到同路径即可离线跑 |
-| `git clone` 连接超时 | GitHub 国内直连不稳定 | 多试两次，或把压缩包版代码直接拷过去用（不一定要 `git clone`） |
+| 报错关键词                                           | 原因                         | 解决办法                                                                              |
+| :---------------------------------------------- | :------------------------- | :-------------------------------------------------------------------------------- |
+| `CUDA out of memory`                            | 显卡显存不够                     | 把 `--batch-size 4` 改成 `--batch-size 2` 或 `--batch-size 1`                         |
+| `No module named 'torch'` 或 `'cv2'`             | 没激活虚拟环境                    | 先运行 `conda activate plane_reg`，确认命令行开头有 `(plane_reg)`                             |
+| `RuntimeError: DataLoader worker ...` (Windows) | Windows 多进程数据加载限制          | 命令末尾加上 `--num-workers 0`                                                          |
+| `FileNotFoundError: 找不到压缩包`                     | 路径写错或没加引号                  | 路径里有 `&`、中文或空格时**必须用英文双引号 `""` 括起来**                                              |
+| `torch.cuda.is_available() == False`            | 装成了 CPU 版 PyTorch          | 卸载重装带 `--index-url https://download.pytorch.org/whl/cu124` 的 PyTorch              |
+| 第一次训练时下载 `resnet18` 卡住                          | 正在从 PyTorch 官网拉 45MB 预训练骨干 | 等 1 分钟，或找师兄把 `~/.cache/torch/hub/checkpoints/resnet18-f37072fd.pth` 拷过去放到同路径即可离线跑 |
+| `git clone` 连接超时                                | GitHub 国内直连不稳定             | 多试两次，或把压缩包版代码直接拷过去用（不一定要 `git clone`）                                             |
