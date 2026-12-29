@@ -354,20 +354,32 @@ render();
 
 
 def main() -> None:
+    import argparse
+
+    ap = argparse.ArgumentParser(description="Export v3-MH to ONNX and render test-set visualizations.")
+    ap.add_argument("--tag", type=str, default="", help="ckpt tag, e.g. p0 / p1 -> M1_v3_mh_irls_ctx_<tag>_best.pt")
+    ap.add_argument("--use-cross-attn", action="store_true")
+    ap.add_argument("--use-point-sa", action="store_true")
+    ap.add_argument("--ctx-layers", type=int, default=1)
+    args = ap.parse_args()
+
     t0 = time.time()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     ckpt_dir = os.path.join(PROJECT_ROOT, "checkpoints_v3_mh_irls")
     out_dir = os.path.join(PROJECT_ROOT, "results_v3_mh_irls", "vis")
     os.makedirs(out_dir, exist_ok=True)
 
-    ckpt_path = os.path.join(ckpt_dir, "M1_v3_mh_irls_ctx_best.pt")
+    ckpt_path = os.path.join(ckpt_dir, f"M1_v3_mh_irls_ctx{'_' + args.tag if args.tag else ''}_best.pt")
     if not os.path.isfile(ckpt_path):
         raise FileNotFoundError(f"找不到权重: {ckpt_path}\n请先运行: python scripts/train_v3_mh_irls.py --epochs 35")
 
-    m_mh = FrustumDenseFusionPlaneNetV3MH(img_ch=32, pt_ch=12, pretrained=False, include_aux=True, use_inter_ctx=True)
+    m_mh = FrustumDenseFusionPlaneNetV3MH(
+        img_ch=32, pt_ch=12, pretrained=False, include_aux=True, use_inter_ctx=True,
+        use_cross_attn=args.use_cross_attn, use_point_sa=args.use_point_sa, ctx_layers=args.ctx_layers,
+    )
     m_mh.load_state_dict(torch.load(ckpt_path, map_location="cpu", weights_only=False)["state_dict"], strict=True)
     onnx_info = export_single_file_onnx(m_mh, ckpt_dir)
-    with open(os.path.join(PROJECT_ROOT, "results_v3_mh_irls", "onnx_v3_mh_parity.json"), "w", encoding="utf-8") as f:
+    with open(os.path.join(PROJECT_ROOT, "results_v3_mh_irls", f"onnx_v3_mh_parity{'_' + args.tag if args.tag else ''}.json"), "w", encoding="utf-8") as f:
         json.dump(onnx_info, f, indent=2)
 
     m_mh = m_mh.to(device).eval()
