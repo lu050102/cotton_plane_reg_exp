@@ -470,6 +470,7 @@ def compute_v3_irls_loss(
     w_irls: float = 0.50,
     w_fallback: float = 0.20,
     w_pt_weight: float = 0.25,
+    w_outlier: float = 0.0,
     w_alpha_prior: float = 0.25,
 ) -> Dict[str, torch.Tensor]:
     """V3 masked multi-task loss with properly scaled smooth_l1 depth loss, direct IRLS loss, and alpha prior."""
@@ -546,6 +547,22 @@ def compute_v3_irls_loss(
         w_target = (aux_lbl == 2).float()
         loss_pt_w = F.binary_cross_entropy_with_logits(preds["pt_weight_logit"][w_mask], w_target[w_mask])
 
+    # 7b. Outlier-targeted weight suppression (训练期，对准背景/穿透离群点)
+    #     aux_lbl==0 的点混了"真离群点"和细小噪声，用"到 GT 平面距离 > 0.05m"再筛一遍；
+    #     对这些点额外加一项 BCE 把权重头往 0 压（系数 w_outlier，默认 0 不启用）。
+    #     训练端定向压权重，不靠推理期硬阈值。
+    loss_outlier_w = torch.tensor(0.0, device=device)
+    if w_outlier > 0.0:
+        p_c_gt = (z_gt.to(device).float().unsqueeze(-1) * batch["r_c"].to(device).float())
+        n_gt_w = batch["n_cam_gt"].to(device).float()
+        dist_gt = torch.abs(((pt_cam.float() - p_c_gt.unsqueeze(1)) * n_gt_w.unsqueeze(1)).sum(dim=-1))
+        out_mask = (pt_valid > 0.5) & (aux_lbl == 0) & (dist_gt > 0.05) & (reg_mask.unsqueeze(1) > 0.5)
+        if bool(torch.any(out_mask)):
+            bce_out = F.binary_cross_entropy_with_logits(
+                preds["pt_weight_logit"][out_mask], torch.zeros_like(preds["pt_weight_logit"][out_mask])
+            )
+            loss_outlier_w = bce_out
+
     total = (
         w_normal * loss_n
         + w_depth * loss_z
@@ -555,6 +572,7 @@ def compute_v3_irls_loss(
         + w_irls * loss_irls
         + w_fallback * loss_fb
         + w_pt_weight * loss_pt_w
+        + w_outlier * loss_outlier_w
         + w_alpha_prior * loss_alpha
     )
     return {
@@ -567,6 +585,7 @@ def compute_v3_irls_loss(
         "loss_irls": loss_irls.detach(),
         "loss_fallback": loss_fb.detach(),
         "loss_pt_weight": loss_pt_w.detach(),
+        "loss_outlier_w": loss_outlier_w.detach(),
         "loss_alpha": loss_alpha.detach(),
     }
 
