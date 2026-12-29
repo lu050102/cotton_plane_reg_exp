@@ -13,6 +13,7 @@
 | `p1-decoder-fusion` | P1：点云 token 全局自注意力 + 2 层实例 decoder（WLS 摘要当 K/V 条件） |
 | `p2-learned-plan-query` | P2：可学习 plan query（K=16 个 query 代替 33 个手工假设 + Hungarian 匹配） |
 | `p0p1-combo` | P0+P1 同时开（`--use-cross-attn --use-point-sa --ctx-layers 2`） |
+| `p3-outlier-pairwise-ranking` | 离群点 pairwise ranking 实验（w_outlier 之后；只约束权重相对次序，见 LOG.md） |
 
 ## 测试集结果（101 帧，n_reg=2284）
 
@@ -90,6 +91,21 @@
 - **结论：不采用**。收益仅噪声级（均 4.86°−0.04°、P95 12.68°−0.24°），z 单调变差（15.94→18.08）；根因是**离群点里 66.8% 的权重本身 ≥0.5（bad 组实例 94.7%）**，权重头没把离群点判低，所以阈值砍的是"卡在阈值附近"的点（主体也中枪，drop_body 到 11%）。`w_thr` 开关保留但默认关闭，不影响现有结果。
 - 后续方向：训练期让权重头把离群点打低（对 `|d|>0.05m` 点额外压 w），而不是推理期硬阈值。
 - 完整时间线见 `docs/experiments/LOG.md`。
+
+## 离群点 pairwise ranking（`p3-outlier-pairwise-ranking`，2026-12-29，失败）
+
+- 动机：w_outlier 把权重压 0 连主体点一起压平。改做**只约束相对次序**的 pairwise ranking（离群点权重排名 < 主体点）。
+- 实现：`compute_v3_irls_loss(..., w_rank=0.0, rank_margin=0.5)`；主体点 `aux_lbl==2` 与离群点 `aux_lbl==0 & |d_gt|>0.05m` 两两 hinge `max(0, margin - (logit_body - logit_outlier))`。训练参数 `--w-rank / --rank-margin`。默认 0 关闭。
+- 训练：`--w-rank 0.5 --rank-margin 0.5 --tag p0p1_rk`（warmstart 自 P0P1，P0P1 开关全开，35 轮，best_ep=29, sc 6.164）→ `checkpoints_v3_mh_irls/M1_v3_mh_irls_ctx_p0p1_rk_best.pt`。
+- 结果（101 帧）：
+
+  | 模型 | 法向均值 | P95 | z MAE | bp50 | valid_auroc | pt_w_auroc | body_w | nonbody_w |
+  |---|---|---|---|---|---|---|---|---|
+  | P0P1 基线 | 4.90° | 12.92° | 15.94 | 15.4 | 0.8021 | 0.6918 | 0.849 | 0.641 |
+  | P0P1_rk | 5.04° | 13.67° | 15.08 | 16.2 | 0.6567 | 0.8069 | 0.828 | 0.465 |
+
+- **结论：不采用**。pt_w_auroc +0.115（0.69→0.81）、bad 组 25.6%→13.0%、Q4 的 P95 38.98→32.27°，但 good 组 3.72→4.35°、valid_auroc −0.145、法向/P95 仍不如基线。rank 损失经 `weight_head` 的共享特征回传，连带把 valid 头与法向回归带偏。
+- **三次离群点尝试（w_thr / w_outlier / w_rank）结论一致**：都改不动整体指标，根因是动了 `weight_head` 的共享表示。再试应换路线：求解器里用鲁棒核或独立的权重重加权模块。详见 `docs/experiments/LOG.md`。
 
 ## 训练期离群点权重抑制（w_outlier，2026-12-29，失败）
 

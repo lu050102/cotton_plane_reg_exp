@@ -97,8 +97,7 @@ def main() -> None:
     ckpt_dir = os.path.join(PROJECT_ROOT, "checkpoints_v3_mh_irls")
     specs = [
         ("P0P1_base", os.path.join(ckpt_dir, "M1_v3_mh_irls_ctx_p0p1_best.pt")),
-        ("P0P1_ow1.0", os.path.join(ckpt_dir, "M1_v3_mh_irls_ctx_p0p1_ow_best.pt")),
-        ("P0P1_ow0.3", os.path.join(ckpt_dir, "M1_v3_mh_irls_ctx_p0p1_ow03_best.pt")),
+        ("P0P1_rk", os.path.join(ckpt_dir, "M1_v3_mh_irls_ctx_p0p1_rk_best.pt")),
     ]
     ds = CuratedBaleDataset(os.path.join(PROJECT_ROOT, "data/vendor_batch1_500_recentered"),
                             split="test", augment=False, is_real=True, enable_geo_aug=False, seed=42)

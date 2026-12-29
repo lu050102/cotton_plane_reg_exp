@@ -471,6 +471,8 @@ def compute_v3_irls_loss(
     w_fallback: float = 0.20,
     w_pt_weight: float = 0.25,
     w_outlier: float = 0.0,
+    w_rank: float = 0.0,
+    rank_margin: float = 0.5,
     w_alpha_prior: float = 0.25,
 ) -> Dict[str, torch.Tensor]:
     """V3 masked multi-task loss with properly scaled smooth_l1 depth loss, direct IRLS loss, and alpha prior."""
@@ -563,6 +565,29 @@ def compute_v3_irls_loss(
             )
             loss_outlier_w = bce_out
 
+    # 7c. Pairwise ranking: 离群点权重应排在主体点之后（只约束相对次序，不压绝对值）
+    #     对每个实例：主体点(aux_lbl==2) 与 真离群点(aux_lbl==0 & |d_gt|>0.05m) 两两配对，
+    #     hinge: max(0, margin - (logit_body - logit_outlier))。不改变权重尺度，只教排序。
+    loss_rank = torch.tensor(0.0, device=device)
+    if w_rank > 0.0:
+        p_c_gt_r = (z_gt.to(device).float().unsqueeze(-1) * batch["r_c"].to(device).float())
+        n_gt_r = batch["n_cam_gt"].to(device).float()
+        dist_gt_r = torch.abs(((pt_cam.float() - p_c_gt_r.unsqueeze(1)) * n_gt_r.unsqueeze(1)).sum(dim=-1))
+        body_rank = (pt_valid > 0.5) & (aux_lbl == 2) & (reg_mask.unsqueeze(1) > 0.5)
+        out_rank = (pt_valid > 0.5) & (aux_lbl == 0) & (dist_gt_r > 0.05) & (reg_mask.unsqueeze(1) > 0.5)
+        wl = preds["pt_weight_logit"].float()  # (B, N) logits (排序等价于权重)
+        rows_l = []
+        for b_i in range(wl.shape[0]):
+            bi = torch.nonzero(body_rank[b_i], as_tuple=False).flatten()
+            oi = torch.nonzero(out_rank[b_i], as_tuple=False).flatten()
+            if bi.numel() == 0 or oi.numel() == 0:
+                continue
+            # 两两配对： (body, out) 的 logit 差应 >= margin
+            diff = wl[b_i][bi].unsqueeze(1) - wl[b_i][oi].unsqueeze(0)      # (n_body, n_out)
+            rows_l.append(F.relu(rank_margin - diff).mean())
+        if rows_l:
+            loss_rank = torch.stack(rows_l).mean()
+
     total = (
         w_normal * loss_n
         + w_depth * loss_z
@@ -573,6 +598,7 @@ def compute_v3_irls_loss(
         + w_fallback * loss_fb
         + w_pt_weight * loss_pt_w
         + w_outlier * loss_outlier_w
+        + w_rank * loss_rank
         + w_alpha_prior * loss_alpha
     )
     return {
@@ -586,6 +612,7 @@ def compute_v3_irls_loss(
         "loss_fallback": loss_fb.detach(),
         "loss_pt_weight": loss_pt_w.detach(),
         "loss_outlier_w": loss_outlier_w.detach(),
+        "loss_rank": loss_rank.detach(),
         "loss_alpha": loss_alpha.detach(),
     }
 

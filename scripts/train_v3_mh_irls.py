@@ -75,6 +75,10 @@ def main() -> None:
     parser.add_argument("--neg-valid-weight", type=float, default=12.0)
     parser.add_argument("--w-outlier", type=float, default=0.0,
                         help="训练期离群点权重抑制系数：对 aux_lbl==0 且 |d_gt|>0.05m 的点额外压权重（0=关闭，默认不变）")
+    parser.add_argument("--w-rank", type=float, default=0.0,
+                        help="P3: pairwise ranking 系数，要求主体点权重排名高于离群点（只约束相对次序）")
+    parser.add_argument("--rank-margin", type=float, default=0.5,
+                        help="P3: ranking hinge margin（logit 差，0.5≈权重差 0.06）")
     parser.add_argument("--from-scratch", action="store_true", help="Ignore existing checkpoints_v3_irls and train from ImageNet ResNet18")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--use-cross-attn", action="store_true", help="P0: enable point-query -> RoI 8x8 cross-modal attention")
@@ -189,7 +193,7 @@ def main() -> None:
     for ep in range(1, args.epochs + 1):
         t0 = time.time()
         model.train()
-        ep_losses = {k: [] for k in ("total", "loss_n", "loss_z", "loss_geo", "loss_valid", "loss_irls", "loss_alpha", "loss_query", "loss_outlier_w")}
+        ep_losses = {k: [] for k in ("total", "loss_n", "loss_z", "loss_geo", "loss_valid", "loss_irls", "loss_alpha", "loss_query", "loss_outlier_w", "loss_rank")}
         for batch in train_loader:
             if batch.get("empty", False):
                 continue
@@ -197,7 +201,8 @@ def main() -> None:
             optimizer.zero_grad(set_to_none=True)
             gt_plane = build_gt_plane_local(batch_dev, device) if args.use_learned_query else None
             preds = model(batch_dev, return_aux=True, gt_plane=gt_plane)
-            ld = compute_v3_irls_loss(preds, batch_dev, neg_valid_weight=args.neg_valid_weight, w_outlier=args.w_outlier)
+            ld = compute_v3_irls_loss(preds, batch_dev, neg_valid_weight=args.neg_valid_weight,
+                                      w_outlier=args.w_outlier, w_rank=args.w_rank, rank_margin=args.rank_margin)
             if args.use_learned_query:
                 qloss = compute_p2_query_matching_loss(preds, batch_dev)
                 lq = qloss["loss_query"]

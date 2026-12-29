@@ -6,6 +6,25 @@
 
 ---
 
+## 2026-12-29 · P3 pairwise ranking 离群点权重（分支 `p3-outlier-pairwise-ranking`，失败）
+
+- **分支隔离**：新建分支 `p3-outlier-pairwise-ranking`（从 `p0p1-combo` fed27e7 切出），本实验所有代码改动/结果只在这个分支上。
+- **动机**：w_outlier 把权重压 0 会把主体点也带平。改做 pairwise ranking——只约束相对次序（离群点权重排名应低于主体点），不压绝对值。
+- **实现**：`compute_v3_irls_loss` 新增 `w_rank=0.0, rank_margin=0.5`；对每个实例，主体点 `aux_lbl==2` 与 真离群点 `aux_lbl==0 & |d_gt|>0.05m` 两两配对，hinge 损失 `max(0, margin - (logit_body - logit_outlier)).mean()`；训练脚本加 `--w-rank / --rank-margin`。`w_rank=0` 时 total 与原来完全一致（3.4410 已验证）。
+- **训练**：`--w-rank 0.5 --rank-margin 0.5 --tag p0p1_rk`，warmstart 自 P0P1，P0P1 开关全开，35 轮，best_ep=29（val n=5.29, sc=6.164）。权重 `checkpoints_v3_mh_irls/M1_v3_mh_irls_ctx_p0p1_rk_best.pt`，日志 `p0p1_rk_train.log`。
+- **测试集（101 帧，n_reg=2284）**：
+
+  | 模型 | 法向均值 | P95 | z MAE | bp50 | <3° | valid_auroc | pt_w_auroc | body_w | nonbody_w |
+  |---|---|---|---|---|---|---|---|---|---|
+  | P0P1 基线 | **4.90°** | **12.92°** | 15.94 | **15.4** | **55.4%** | **0.8021** | 0.6918 | 0.849 | 0.641 |
+  | P0P1_rk | 5.04° | 13.67° | **15.08** | 16.2 | 54.0% | 0.6567 | **0.8069** | 0.828 | 0.465 |
+
+  bad 组占比 25.6%→13.0%，Q4（离群占比最高 25%）P95 38.98°→32.27°；但 good 组 3.72→4.35°/P95 9.34→10.51，valid_auroc −0.145。
+- **结论：不采用**。pt_w_auroc +0.115（接近 w_outlier 1.0 的 0.82）、z 略好（−0.86mm），但 valid_auroc 大跌、good 组变差、法向与 P95 仍不如基线。原因：rank 损失经 `weight_head` 的共享特征 `f_fused` 回传到整网表示，连带把 valid 头和法向回归带偏。
+- **三次离群点尝试的总结**（w_thr 推理期硬剔除 / w_outlier 训练期压 0 / w_rank 排序）：都让“离群点 vs 主体点”的权重区分度变好或有害无益，但**没有任何一次让整体指标（法向/P95/valid_auroc）变好**。共同根因：所有改法都动到 `weight_head` 的共享特征/尺度，连累 valid 头与法向回归。若再试，建议不碰 `weight_head`，改在求解器里加鲁棒核（Huber/Tukey 重加权，IRLS 已有）或在 `wls_solver` 输入处对点权做独立的重加权模块。
+
+---
+
 ## 2026-12-29 · 训练期离群点权重抑制（w_outlier，两次尝试都失败）
 
 - **背景**：上一轮推理期硬剔除（w_thr）无效，诊断显示离群点 66.8% 本身权重 ≥0.5（bad 组 94.7%），权重头没把离群点判低。于是改在训练期让权重头把离群点压到 0。
