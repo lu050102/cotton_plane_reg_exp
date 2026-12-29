@@ -124,6 +124,7 @@ class DifferentiableMultiHypIRLSSolver(nn.Module):
         sigma1: float = 0.028,
         sigma2: float = 0.018,
         consensus_temp: float = 28.0,
+        w_thr: float = 0.0,
     ):
         super().__init__()
         self.ridge_lambda = float(ridge_lambda)
@@ -131,6 +132,8 @@ class DifferentiableMultiHypIRLSSolver(nn.Module):
         self.sigma1 = float(sigma1)
         self.sigma2 = float(sigma2)
         self.consensus_temp = float(consensus_temp)
+        # 推理期硬剔除：w_sem < w_thr 的点权重置 0（0.0 = 关闭，训练时保持 0）
+        self.w_thr = float(w_thr)
 
     def forward(
         self,
@@ -155,6 +158,15 @@ class DifferentiableMultiHypIRLSSolver(nn.Module):
             zl = p32[:, :, 2]
 
             w_sem = torch.sigmoid(wl32) * pv32  # (B, N)
+            if self.w_thr > 0.0:
+                # 推理期硬剔除：低于阈值的点权重置零（不改梯度，仅推理用；训练 w_thr=0 等价不变）
+                keep = (w_sem >= self.w_thr).to(w_sem.dtype)
+                # 保底：至少保留 w_sem 最大的 3 个有效点，避免全零权重让 WLS 退化
+                k_keep = min(3, w_sem.shape[-1])
+                top_idx = torch.topk(w_sem, k=k_keep, dim=-1, largest=True).indices
+                floor = torch.zeros_like(keep).scatter_(-1, top_idx, 1.0)
+                keep = torch.maximum(keep, floor)
+                w_sem = w_sem * keep
             w_sem_sum = w_sem.sum(dim=-1)       # (B,)
             w_norm = w_sem / w_sem_sum.unsqueeze(-1).clamp(min=1e-4)
 
@@ -323,6 +335,7 @@ class LearnedPlanQuerySolver(nn.Module):
         sigma2: float = 0.018,
         consensus_temp: float = 28.0,
         kappa_init: float = 0.0,
+        w_thr: float = 0.0,
     ):
         super().__init__()
         self.k_queries = int(k_queries)
@@ -331,6 +344,8 @@ class LearnedPlanQuerySolver(nn.Module):
         self.sigma1 = float(sigma1)
         self.sigma2 = float(sigma2)
         self.consensus_temp = float(consensus_temp)
+        # 推理期硬剔除：w_sem < w_thr 的点权重置 0（0.0 = 关闭，训练时保持 0）
+        self.w_thr = float(w_thr)
 
         # K 个可学习 query 方向（3 维单位向量），Fibonacci 球面均匀初始化
         import math
@@ -409,6 +424,13 @@ class LearnedPlanQuerySolver(nn.Module):
             zl = p32[:, :, 2]
 
             w_sem = torch.sigmoid(wl32) * pv32
+            if self.w_thr > 0.0:
+                keep = (w_sem >= self.w_thr).to(w_sem.dtype)
+                k_keep = min(3, w_sem.shape[-1])
+                top_idx = torch.topk(w_sem, k=k_keep, dim=-1, largest=True).indices
+                floor = torch.zeros_like(keep).scatter_(-1, top_idx, 1.0)
+                keep = torch.maximum(keep, floor)
+                w_sem = w_sem * keep
             w_sem_sum = w_sem.sum(dim=-1)
 
             A, Bm, C, Vh = self._assumption_planes(p32, w_sem)   # (B, K)
