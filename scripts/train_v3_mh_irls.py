@@ -50,6 +50,8 @@ def main() -> None:
     parser.add_argument("--from-scratch", action="store_true", help="Ignore existing checkpoints_v3_irls and train from ImageNet ResNet18")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--use-cross-attn", action="store_true", help="P0: enable point-query -> RoI 8x8 cross-modal attention")
+    parser.add_argument("--use-point-sa", action="store_true", help="P1: enable point-token global self-attention fusion (residual)")
+    parser.add_argument("--ctx-layers", type=int, default=1, help="P1: number of inter-instance decoder layers (1 = legacy single block)")
     parser.add_argument("--tag", type=str, default="", help="Optional tag appended to model/ckpt name, e.g. p0")
     parser.add_argument("--init-from", type=str, default="", help="Optional warmstart ckpt overriding the default v3 init path")
     args = parser.parse_args()
@@ -116,17 +118,18 @@ def main() -> None:
     init_ckpt = args.init_from if args.init_from else os.path.join(PROJECT_ROOT, "checkpoints_v3_irls/M1_v3_irls_ctx_best.pt")
     use_warmstart = (not args.from_scratch) and os.path.isfile(init_ckpt)
     if use_warmstart:
-        model = FrustumDenseFusionPlaneNetV3MH(img_ch=32, pt_ch=12, pretrained=False, include_aux=True, use_inter_ctx=True, use_cross_attn=args.use_cross_attn).to(device)
+        model = FrustumDenseFusionPlaneNetV3MH(img_ch=32, pt_ch=12, pretrained=False, include_aux=True, use_inter_ctx=True, use_cross_attn=args.use_cross_attn, use_point_sa=args.use_point_sa, ctx_layers=args.ctx_layers).to(device)
         miss, unexp = load_v3mh_warmstart(model, init_ckpt)
-        assert len(unexp) == 0 and all("cross_attn" in k for k in miss), f"unexpected missing={miss} unexpected={unexp}"
+        new_prefixes = ("point_sa", "ctx_blocks", "cross_attn")
+        assert len(unexp) == 0 and all(any(p in k for p in new_prefixes) for k in miss), f"unexpected missing={miss} unexpected={unexp}"
         if miss:
-            print(f"[INFO] cross-attr warmstart: {len(miss)} new P0 params randomly initialized (proj zero-init).", flush=True)
+            print(f"[INFO] warmstart: {len(miss)} new P0/P1 params randomly initialized (output projs zero-init).", flush=True)
         lr_bb = args.lr_bb if args.lr_bb is not None else 3e-5
         lr_head = args.lr_head if args.lr_head is not None else 1.5e-4
         init_src = os.path.abspath(init_ckpt)
     else:
         print("[INFO] 从 ImageNet ResNet18 预训练骨干起步训练 M1_v3_mh_irls_ctx。", flush=True)
-        model = FrustumDenseFusionPlaneNetV3MH(img_ch=32, pt_ch=12, pretrained=True, include_aux=True, use_inter_ctx=True, use_cross_attn=args.use_cross_attn).to(device)
+        model = FrustumDenseFusionPlaneNetV3MH(img_ch=32, pt_ch=12, pretrained=True, include_aux=True, use_inter_ctx=True, use_cross_attn=args.use_cross_attn, use_point_sa=args.use_point_sa, ctx_layers=args.ctx_layers).to(device)
         lr_bb = args.lr_bb if args.lr_bb is not None else 1.5e-4
         lr_head = args.lr_head if args.lr_head is not None else 8e-4
         init_src = "torchvision_resnet18_imagenet"
@@ -195,6 +198,8 @@ def main() -> None:
                     "model": model_name,
                     "use_inter_ctx": True,
                     "use_cross_attn": bool(args.use_cross_attn),
+                    "use_point_sa": bool(args.use_point_sa),
+                    "ctx_layers": int(args.ctx_layers),
                     "init_source": init_src,
                     "epoch": ep,
                     "total_opt_steps": total_opt_steps,
@@ -230,6 +235,8 @@ def main() -> None:
     summary = {
         "model": model_name,
         "use_cross_attn": bool(args.use_cross_attn),
+        "use_point_sa": bool(args.use_point_sa),
+        "ctx_layers": int(args.ctx_layers),
         "init_source": init_src,
         "git_hash": git_hash,
         "epochs": args.epochs,

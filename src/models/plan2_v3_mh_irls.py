@@ -379,6 +379,184 @@ class CrossModalCrossAttention(nn.Module):
         return out
 
 
+class PointTokenSelfAttention(nn.Module):
+    """P1 点云 token 自注意力：每个点作为一个 token，做带掩码的多头自注意力。
+
+    与 P0 的区别：P0 是“点云 Q 横看 RoI 相机网格”（跨模态、局部窗口），
+    这里每个点看的是**同一实例内全部其他点**（单模态、全局、点对点），
+    补上 PointGeomEncoder 的 MaskedSelfAttention 之外更深一层的点间推理，
+    让平面内点互相强化、离群点被压下去。
+
+    对相机特征做了一次 1x1 融合（f_img_pts 先线性投到 d_model 后加到点 token 上），
+    所以仍是“多模态”的，只是注意力方向相反：由点来聚合全实例的相机/几何上下文。
+    残差结构 + 输出层零初始化 → 训练起点严格等价于旧模型。
+    """
+
+    def __init__(self, d_model: int = 128, num_heads: int = 4, num_layers: int = 2, dropout: float = 0.1):
+        super().__init__()
+        assert d_model % num_heads == 0
+        self.d_model = d_model
+        self.num_heads = num_heads
+        self.head_dim = d_model // num_heads
+        self.scale = self.head_dim ** -0.5
+
+        self.img_to_tok = nn.Sequential(
+            nn.Conv1d(32, d_model, 1, bias=False),
+            nn.BatchNorm1d(d_model),
+            nn.SiLU(inplace=True),
+        )
+        self.layers = nn.ModuleList()
+        for _ in range(num_layers):
+            self.layers.append(
+                nn.ModuleDict(
+                    {
+                        "norm1": nn.LayerNorm(d_model),
+                        "qkv": nn.Linear(d_model, d_model * 3, bias=False),
+                        "proj": nn.Linear(d_model, d_model),
+                        "norm2": nn.LayerNorm(d_model),
+                        "ffn": nn.Sequential(
+                            nn.Linear(d_model, d_model * 2),
+                            nn.SiLU(inplace=True),
+                            nn.Linear(d_model * 2, d_model),
+                        ),
+                        "drop": nn.Dropout(dropout),
+                    }
+                )
+            )
+        self.out_proj = nn.Linear(d_model, d_model)
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+    def forward(
+        self,
+        f_geo: torch.Tensor,      # (B, 128, N)
+        f_img_pts: torch.Tensor,  # (B, 32, N)
+        pt_valid: torch.Tensor,   # (B, N)
+    ) -> torch.Tensor:
+        B, D, N = f_geo.shape
+        dtype = f_geo.dtype
+        x = f_geo + self.img_to_tok(f_img_pts)          # (B, D, N) 先做点级多模态加和
+        x = x.transpose(1, 2).to(dtype)                 # (B, N, D)
+
+        valid = pt_valid.to(dtype)                      # (B, N)
+        pair_mask = valid.unsqueeze(1) * valid.unsqueeze(2)   # (B, N, N) 仅有效-有效可见
+        has_valid = (valid.sum(dim=-1, keepdim=True) > 0.5).to(dtype)  # (B, 1)
+        # 无有效点时整批跳过，避免全 -1e4 导致 softmax 均匀 + 无效点污染
+        keep_batch = has_valid.unsqueeze(-1)            # (B, 1, 1)
+
+        for layer in self.layers:
+            h = layer["norm1"](x)
+            qkv = layer["qkv"](h).view(B, N, 3, self.num_heads, self.head_dim)
+            q = qkv[:, :, 0].permute(0, 2, 1, 3)        # (B, H, N, Dh)
+            k = qkv[:, :, 1].permute(0, 2, 1, 3)
+            v = qkv[:, :, 2].permute(0, 2, 1, 3)
+            logits = torch.matmul(q, k.transpose(-2, -1)) * self.scale  # (B,H,N,N)
+            logits = logits + (1.0 - pair_mask).unsqueeze(1) * (-1e4)
+            attn = F.softmax(logits, dim=-1)
+            attn = layer["drop"](attn)
+            o = torch.matmul(attn, v).transpose(1, 2).reshape(B, N, D)
+            x = x + layer["drop"](layer["proj"](o)) * keep_batch
+
+            x = x + layer["drop"](layer["ffn"](layer["norm2"](x))) * keep_batch
+
+        out = self.out_proj(x) * keep_batch             # (B, N, D)
+        out = out.transpose(1, 2)                       # (B, D, N)
+        out = out * valid.unsqueeze(1)                  # 无效点输出归零，不污染下游
+        return out
+
+
+class InstanceDecoderBlock(nn.Module):
+    """P1 的实例级 decoder 层：自注意力 + FFN，行为与 InterInstanceContextBlockV3 一致但可堆叠。
+
+    区别：InterInstanceContextBlockV3 是单层、把 WLS/IRLS 摘要投影后加到 token 上；
+    这里把 WLS 摘要当作 **key/value 条件**（cross-attn：实例 token 作 Q，WLS 摘要作 K/V），
+    每层都注入一次“几何解算结果”，让多层之间持续传递“我当前解算得好不好”的信息。
+    """
+
+    def __init__(self, dim: int = 256, num_heads: int = 4, wls_dim: int = 7, dropout: float = 0.1):
+        super().__init__()
+        assert dim % num_heads == 0
+        self.dim = dim
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+        self.scale = self.head_dim ** -0.5
+
+        self.wls_proj = nn.Sequential(
+            nn.Linear(wls_dim, 64),
+            nn.SiLU(inplace=True),
+            nn.Linear(64, dim),
+        )
+        self.norm1 = nn.LayerNorm(dim)
+        self.sa_qkv = nn.Linear(dim, dim * 3, bias=False)
+        self.sa_proj = nn.Linear(dim, dim)
+        self.rel_pos_mlp = nn.Sequential(
+            nn.Linear(4, 32),
+            nn.SiLU(inplace=True),
+            nn.Linear(32, num_heads),
+        )
+
+        self.norm_c = nn.LayerNorm(dim)
+        self.ca_q = nn.Linear(dim, dim, bias=False)
+        self.ca_k = nn.Linear(dim, dim, bias=False)
+        self.ca_v = nn.Linear(dim, dim, bias=False)
+        self.ca_proj = nn.Linear(dim, dim)
+
+        self.norm2 = nn.LayerNorm(dim)
+        self.ffn = nn.Sequential(
+            nn.Linear(dim, dim * 2),
+            nn.SiLU(inplace=True),
+            nn.Linear(dim * 2, dim),
+        )
+        self.drop = nn.Dropout(dropout)
+
+        for m in (self.sa_proj, self.ca_proj, self.ffn[-1]):
+            nn.init.zeros_(m.weight)
+            nn.init.zeros_(m.bias)
+
+    def forward(
+        self,
+        x: torch.Tensor,             # (M, D)
+        wls_cond: torch.Tensor,      # (M, wls_dim) 已经 detach 的摘要
+        p_init: torch.Tensor,        # (M, 3)
+        img_idx: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        M, D = x.shape
+        # 1) token-to-token 自注意力（带相对位置偏置 + 同帧掩码）
+        h = self.norm1(x)
+        qkv = self.sa_qkv(h).view(M, 3, self.num_heads, self.head_dim)
+        q = qkv[:, 0].permute(1, 0, 2)
+        k = qkv[:, 1].permute(1, 0, 2)
+        v = qkv[:, 2].permute(1, 0, 2)
+        dp = (p_init.unsqueeze(1) - p_init.unsqueeze(0)).clamp(-6.0, 6.0)
+        dist = torch.sqrt((dp * dp).sum(dim=-1, keepdim=True) + 1e-6)
+        rel_bias = self.rel_pos_mlp(torch.cat([dp, dist], dim=-1)).permute(2, 0, 1)
+        logits = torch.bmm(q, k.transpose(1, 2)) * self.scale + rel_bias
+        if img_idx is not None:
+            same_frame = (img_idx.unsqueeze(1) == img_idx.unsqueeze(0)).to(logits.dtype)
+            logits = logits + (1.0 - same_frame).unsqueeze(0) * (-1e4)
+        attn = F.softmax(logits, dim=-1)
+        attn_v = torch.bmm(attn, v).permute(1, 0, 2).reshape(M, D)
+        x = x + self.drop(self.sa_proj(attn_v))
+
+        # 2) 与 WLS 摘要的交叉注意力：每个实例 token 查询自己的解算状态
+        c = self.wls_proj(wls_cond)                       # (M, D)
+        hq = self.norm_c(x)
+        cq = self.ca_q(hq).view(M, self.num_heads, self.head_dim).permute(1, 0, 2)  # (H,M,Dh)
+        ck = self.ca_k(c).view(M, self.num_heads, self.head_dim).permute(1, 0, 2)
+        cv = self.ca_v(c).view(M, self.num_heads, self.head_dim).permute(1, 0, 2)
+        clog = torch.bmm(cq, ck.transpose(1, 2)) * self.scale  # (H,M,M)
+        if img_idx is not None:
+            same_c = (img_idx.unsqueeze(1) == img_idx.unsqueeze(0)).to(clog.dtype).unsqueeze(0)
+            clog = clog + (1.0 - same_c) * (-1e4)
+        c_attn = F.softmax(clog, dim=-1)
+        c_out = torch.bmm(c_attn, cv).permute(1, 0, 2).reshape(M, D)
+        x = x + self.drop(self.ca_proj(c_out)) + self.drop(c)
+
+        # 3) FFN
+        x = x + self.drop(self.ffn(self.norm2(x)))
+        return x
+
+
 class InstancePlaneHeadV3MH(nn.Module):
     """DenseFusion + Multi-Hypothesis Consensus IRLS + Residual-Aware Gate & Inter-Instance Context."""
 
@@ -389,14 +567,21 @@ class InstancePlaneHeadV3MH(nn.Module):
         include_aux: bool = True,
         use_inter_ctx: bool = True,
         use_cross_attn: bool = False,
+        use_point_sa: bool = False,
+        ctx_layers: int = 1,
     ):
         super().__init__()
         self.use_inter_ctx = bool(use_inter_ctx)
         self.use_cross_attn = bool(use_cross_attn)
+        self.use_point_sa = bool(use_point_sa)
+        self.ctx_layers = int(ctx_layers)
 
         self.pt_enc = PointGeomEncoder(pt_ch=pt_ch, feat_dim=128)
         self.cross_attn: Optional[CrossModalCrossAttention] = (
             CrossModalCrossAttention(q_dim=128, kv_dim=img_ch, num_heads=4, pe_dim=4) if self.use_cross_attn else None
+        )
+        self.point_sa: Optional[PointTokenSelfAttention] = (
+            PointTokenSelfAttention(d_model=128, num_heads=4, num_layers=2) if self.use_point_sa else None
         )
         self.dense_fusion = nn.Sequential(
             nn.Conv1d(img_ch + 128, 256, 1, bias=False),
@@ -434,7 +619,14 @@ class InstancePlaneHeadV3MH(nn.Module):
 
         self.wls_solver = DifferentiableMultiHypIRLSSolver()
         self.ctx_block: Optional[InterInstanceContextBlockV3] = (
-            InterInstanceContextBlockV3(dim=256, num_heads=4) if self.use_inter_ctx else None
+            InterInstanceContextBlockV3(dim=256, num_heads=4)
+            if (self.use_inter_ctx and self.ctx_layers == 1)
+            else None
+        )
+        self.ctx_blocks: Optional[nn.ModuleList] = (
+            nn.ModuleList([InstanceDecoderBlock(dim=256, num_heads=4) for _ in range(self.ctx_layers)])
+            if (self.use_inter_ctx and self.ctx_layers > 1)
+            else None
         )
         self.gate_head = nn.Sequential(
             nn.Linear(256 + 6, 64),
@@ -469,6 +661,9 @@ class InstancePlaneHeadV3MH(nn.Module):
                 feat_per_inst_img, roi_grid.squeeze(1), mode="bilinear", padding_mode="zeros", align_corners=False
             )
             f_geo = f_geo + self.cross_attn(f_geo, roi_feat_q, roi_mask)
+        if self.point_sa is not None:
+            # P1: 点云 token 全局自注意力（同一实例内点对点 + 点级相机特征注入），残差加回 f_geo
+            f_geo = f_geo + self.point_sa(f_geo, f_img_pts, pt_valid)
         f_fused = self.dense_fusion(torch.cat([f_img_pts, f_geo], dim=1))
         g_attn = self.attn_pool(f_fused, pt_valid)
         g_max = masked_max_pool(f_fused, pt_valid)
@@ -495,7 +690,22 @@ class InstancePlaneHeadV3MH(nn.Module):
 
         with torch.amp.autocast("cuda", enabled=False):
             p_init = z_init.float().unsqueeze(-1) * r_c.float()
-            if self.ctx_block is not None:
+            if self.ctx_blocks is not None:
+                # P1: 多层 decoder，每层都把 WLS/IRLS 摘要作为条件注入
+                wls_cond = torch.cat(
+                    [
+                        wls_out["n_cam_wls"].detach(),
+                        wls_out["geo_ok"].detach().unsqueeze(-1),
+                        wls_out["dz_wls"].detach().unsqueeze(-1),
+                        (wls_out["irls_res_mean"].detach() * 10.0).unsqueeze(-1),
+                        wls_out["inlier_ratio"].detach().unsqueeze(-1),
+                    ],
+                    dim=-1,
+                )
+                ctx_vec = inst_vec.float()
+                for blk in self.ctx_blocks:
+                    ctx_vec = blk(ctx_vec, wls_cond, p_init, img_idx)
+            elif self.ctx_block is not None:
                 ctx_vec = self.ctx_block(
                     inst_vec.float(),
                     wls_out["n_cam_wls"],
@@ -571,10 +781,14 @@ class FrustumDenseFusionPlaneNetV3MH(nn.Module):
         include_aux: bool = True,
         use_inter_ctx: bool = True,
         use_cross_attn: bool = False,
+        use_point_sa: bool = False,
+        ctx_layers: int = 1,
     ):
         super().__init__()
         self.use_inter_ctx = bool(use_inter_ctx)
         self.use_cross_attn = bool(use_cross_attn)
+        self.use_point_sa = bool(use_point_sa)
+        self.ctx_layers = int(ctx_layers)
         self.img_backbone = ImageBackboneLite(out_ch=img_ch, pretrained=pretrained)
         self.inst_head = InstancePlaneHeadV3MH(
             img_ch=img_ch,
@@ -582,6 +796,8 @@ class FrustumDenseFusionPlaneNetV3MH(nn.Module):
             include_aux=include_aux,
             use_inter_ctx=use_inter_ctx,
             use_cross_attn=use_cross_attn,
+            use_point_sa=use_point_sa,
+            ctx_layers=ctx_layers,
         )
 
     def forward(self, batch: Dict[str, Any], return_aux: bool = True) -> Dict[str, torch.Tensor]:
