@@ -48,6 +48,7 @@
 - 权重：`checkpoints_v3_mh_irls/M1_v3_mh_irls_ctx_p2_best.pt`；日志 `p2_train.log`。
 - 评测：`scripts/eval_p2_compare.py`（四方对比 base/P0/P1/P2）→ `results_v3_mh_irls/eval_p2_compare.json`。
 - 单测：`tests/test_p2_learned_query.py`（solver 前向/梯度、gt_cost、ONNX 单文件 opset-17 导出 + ORT parity 5.96e-08）。
+- ONNX：`checkpoints_v3_mh_irls/p2_onnx/`（encoder 2.67MB + head **4.37MB**，FP32 parity head 2.86e-06 / enc 7.39e-06，latency M=12 **6.893ms**）；parity JSON `results_v3_mh_irls/onnx_v3_mh_parity_p2.json`。导出命令 `export_and_vis_v3_mh_irls.py --tag p2 --use-learned-query --k-queries 16`。注意 P2 head 反而比基线/ P0 小（4.37 vs 4.41/4.6MB）：33 个手工假设的几何逻辑换成了 K=16 个可学习参数，ONNX 图里少了那套假设生成分支——这也侧面印证了 P2 几何变差的根源。
 - 结论：**明显变差**。法向 7.45°（P95 28.04°，<3° 仅 42.2%）、z 18.4mm；但 pt_w_auroc **0.7180 四方最高**、valid_f1 0.9989 最高。valid_auroc 0.7211 与 P0 相当（低于基线 0.7623/P1 0.7703），body_w/nonbody_w 降到 0.7914/0.5315（四方最差）。原因猜测：kappa 全 0 起步时 16 个 query 完全等价（权重场全是 w_sem），可学习先验丢失了手工 33 假设的方向覆盖（尤其异常/翘包方向）；Query matching 只监督 `query_probs` 选对 query，没有把 query 的方向往"真值法向"直接拉（只有 WLS 残差间接管）。K=16 也比 33 少一半。
 
 ## P0/P1/P2 四方对比表（同口径，101 帧，n_reg=2284）
@@ -70,4 +71,6 @@ python scripts/train_v3_mh_irls.py --epochs 35 --batch-size 2 --use-learned-quer
   --init-from checkpoints_v3_mh_irls/M1_v3_mh_irls_ctx_best.pt
 # 评测（各自分支）
 python scripts/eval_p0_compare.py    # P1: eval_p1_compare.py  P2: eval_p2_compare.py（四方同表）
+# ONNX 导出（P2）
+python scripts/export_and_vis_v3_mh_irls.py --tag p2 --use-learned-query --k-queries 16
 ```
